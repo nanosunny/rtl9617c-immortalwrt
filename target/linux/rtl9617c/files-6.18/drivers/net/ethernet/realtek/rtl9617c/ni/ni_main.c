@@ -6,6 +6,7 @@
 #include <linux/etherdevice.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_net.h>
@@ -345,7 +346,7 @@ void rtl_ni_tx_restart(struct rtl9617c_ni *ni)
 	int ret = 0;
 
 	mutex_lock(&ni->lock);
-	if (!ni->users || READ_ONCE(ni->tx_closing)) {
+	if (!ni->engine_started || !ni->users || READ_ONCE(ni->tx_closing)) {
 		mutex_unlock(&ni->lock);
 		return;
 	}
@@ -402,6 +403,8 @@ static void rtl_ni_tx_timeout_work_fn(struct work_struct *work)
 	struct rtl9617c_ni *ni = container_of(work, struct rtl9617c_ni,
 					      tx_timeout_work);
 
+	if (READ_ONCE(ni->tx_closing))
+		return;
 	if (rtl_ni_tx_soft_recover(ni)) {
 		dev_warn_ratelimited(ni->dev,
 				     "TX stall cleared by waking stopped ring, no DMA reset\n");
@@ -600,18 +603,19 @@ static void rtl_ni_engine_stop(struct rtl9617c_ni *ni)
 	ni->rx_active = false;
 	for (c = 0; c < ni->qm.num_rxq; c++)
 		rtl_ni_irq_enable(ni, c, false);
+	rtl_ni_qm_stop(ni);
 	spin_unlock_irqrestore(&ni->rx_lock, flags);
 
 	for (c = 0; c < ni->qm.num_rxq; c++)
 		synchronize_irq(ni->qm.rxq[c].irq);
+	/* Allow in-flight L3QM DMA bursts to settle before disabling NAPI and
+	 * releasing RX page_pool buffers back to the allocator.
+	 */
+	usleep_range(1000, 2000);
 	for (c = 0; c < ni->qm.num_rxq; c++)
 		napi_disable(&ni->qm.rxq[c].napi);
 	hrtimer_cancel(&ni->timer);
 
-	spin_lock_irqsave(&ni->rx_lock, flags);
-	rtl_ni_qm_stop(ni);
-	spin_unlock_irqrestore(&ni->rx_lock, flags);
-	usleep_range(100, 200);
 	rtl_ni_qm_drain_slots(ni);
 
 	rtl_ni_tx_rings_lock(ni, &flags);
@@ -627,9 +631,12 @@ int rtl_ni_engine_get(struct rtl9617c_ni *ni)
 	int ret = 0;
 
 	mutex_lock(&ni->lock);
-	if (!ni->users) {
+	if (!ni->engine_started) {
 		ret = rtl_ni_engine_start(ni);
-		started = !ret;
+		if (!ret) {
+			ni->engine_started = true;
+			started = true;
+		}
 	}
 	if (!ret)
 		ni->users++;
@@ -642,8 +649,15 @@ int rtl_ni_engine_get(struct rtl9617c_ni *ni)
 void rtl_ni_engine_put(struct rtl9617c_ni *ni)
 {
 	mutex_lock(&ni->lock);
-	if (!WARN_ON_ONCE(!ni->users) && !--ni->users)
-		rtl_ni_engine_stop(ni);
+	if (!WARN_ON_ONCE(!ni->users))
+		ni->users--;
+	/*
+	 * Keep the shared NI/L3QM/DMA/FE dataplane initialized across runtime
+	 * port bounces (e.g. /etc/init.d/network restart).  Pulsing TAURUS
+	 * QM_RESET_BIT at runtime after traffic has flowed wedges the NE AXI
+	 * fabric and breaks active PE/WFO consumers; final teardown runs in
+	 * rtl_ni_shutdown() / rtl_ni_remove().
+	 */
 	mutex_unlock(&ni->lock);
 }
 
@@ -753,11 +767,32 @@ static int rtl_ni_probe(struct platform_device *pdev)
 			PTR_ERR(ni->qm.axi));
 		return PTR_ERR(ni->qm.axi);
 	}
-	ni->reset = devm_platform_ioremap_resource_byname(pdev, "reset");
-	if (IS_ERR(ni->reset)) {
-		dev_err(dev, "ioremap reset failed: %ld\n",
-			PTR_ERR(ni->reset));
-		return PTR_ERR(ni->reset);
+	{
+		struct resource *rst_res;
+
+		rst_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "reset");
+		if (!rst_res)
+			return -EINVAL;
+		if (((rst_res->start >> 32) == 0 || (rst_res->start >> 32) == 4) &&
+		    (rst_res->start & 0xffffffffULL) >= RTL_GLOBAL_BASE_PHYS &&
+		    (rst_res->start & 0xffffffffULL) < RTL_GLOBAL_BASE_PHYS + 0x1000ULL) {
+			struct regmap *glb;
+
+			glb = syscon_regmap_lookup_by_compatible("realtek,taurus-soc");
+			if (!IS_ERR(glb)) {
+				ni->glb = glb;
+				ni->reset_off = (u32)((rst_res->start & 0xffffffffULL) -
+						      RTL_GLOBAL_BASE_PHYS);
+			}
+		}
+		if (!ni->glb) {
+			ni->reset = devm_platform_ioremap_resource_byname(pdev, "reset");
+			if (IS_ERR(ni->reset)) {
+				dev_err(dev, "ioremap reset failed: %ld\n",
+					PTR_ERR(ni->reset));
+				return PTR_ERR(ni->reset);
+			}
+		}
 	}
 	if (IS_ENABLED(CONFIG_RTL9617C_FE)) {
 		ni->fe_axi = devm_platform_ioremap_resource_byname(pdev, "fe-axi");
@@ -919,9 +954,11 @@ static void rtl_ni_shutdown(struct platform_device *pdev)
 	}
 	rtnl_unlock();
 
+	cancel_work_sync(&ni->tx_timeout_work);
 	mutex_lock(&ni->lock);
-	if (ni->users) {
+	if (ni->engine_started) {
 		rtl_ni_engine_stop(ni);
+		ni->engine_started = false;
 		ni->users = 0;
 	}
 	mutex_unlock(&ni->lock);
@@ -939,6 +976,13 @@ static void rtl_ni_remove(struct platform_device *pdev)
 	rtl_ni_ptp_cleanup();
 	rtl_ni_l2fe_unregister_ni();
 	cancel_work_sync(&ni->tx_timeout_work);
+	mutex_lock(&ni->lock);
+	if (ni->engine_started) {
+		rtl_ni_engine_stop(ni);
+		ni->engine_started = false;
+		ni->users = 0;
+	}
+	mutex_unlock(&ni->lock);
 	rtl_te_flow_debugfs_exit(&ni->te);
 	rtl_te_flow_set_sync(&ni->te, NULL, NULL);
 	rtl_fe_destroy(ni->fe);
