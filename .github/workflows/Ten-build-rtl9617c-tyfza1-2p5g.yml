@@ -1,0 +1,308 @@
+# =============================================================================
+# 天邑 TYFZA1 2.5G 固件自动编译（four-build，修复版）
+# 适用仓库：nanosunny/rtl9617c-immortalwrt（ImmortalWrt / Linux 6.18 / RTL9617C）
+# 放置位置：<仓库根目录>/.github/workflows/four-build-rtl9617c-tyfza1-2p5g.yml
+#
+# 目标平台（取自仓库 target/linux/rtl9617c/）：
+#   TARGET    = rtl9617c
+#   SUBTARGET = generic
+#   DEVICE    = tianyi_tyfza1_2p5g   （天邑 TYFZA1 / 2.5G）
+#
+# -----------------------------------------------------------------------------
+# 【本次失败点】run 47953977039（发布标签 tianyi_tyfza1_2p5g-build2）
+#   feeds/rtl9617c/rtl9617c-pe-offload 编译中止，并连带 make world 失败：
+#     fatal error: error in backend: Code generation for MIPS-I is not implemented
+#     make[4]: *** [Makefile:42: pe-main.o] Error 1
+#     make[3]: *** [.../rtl9617c-pe-offload-3.1.0/.built] Error 2
+#     make[2]: *** [package/Makefile:255: .../rtl9617c-pe-offload/compile] Error 1
+#     make[1]: *** [package/Makefile:251: .../.package_compile] Error 2
+#     make:   *** [include/toplevel.mk:272: world] Error 2
+#
+# 【原因】该包用 clang 从源码编译一段裸机 MIPS-I（Taroko PE）固件，命令形如
+#   /usr/bin/clang --target=mipsel-unknown-none-elf -march=mips1 ... -c pe-main.c
+#   Ubuntu 22.04 自带 clang 14；LLVM 14 的 MIPS 后端对 MIPS-I 直接
+#   report_fatal_error("Code generation for MIPS-I is not implemented")，不生成任何代码。
+#   LLVM 15 起该处只打印 warning，代码可正常生成，故分界线在 15。
+#   同目录的汇编 pe-entry.S 能过、只有 C 文件 pe-main.c 崩在后端，可判定是工具链问题。
+#
+# 【处理】新增「安装 clang-18 工具链」步骤，从 apt.llvm.org 官方源安装
+#   clang-18 / lld-18 / llvm-18 / llvm-18-tools，并逐个校验可执行文件到位。
+#   装好后无需改动上游固件 Makefile，它会自行优先挑中 18 那一套。
+#
+# 【同时修好的其它问题】
+#   1) 编译日志落盘：make 步骤改为 ... 2>&1 | tee logs/build.log，失败时
+#      「失败时上传编译日志」不再出现 "No files were found with the provided path: logs/"。
+#   2) 失败日志上传的 if-no-files-found 由 ignore 改为 warn，缺日志时给出提示。
+#   3) Release 步骤补 success() 前置条件；发布令牌回退改为 secrets.GITHUB_TOKEN
+#      （本仓库 GITHUB_TOKEN 已具备 Contents: write；原写法依赖的 ACTION_TOKEN
+#       通常并未配置，取空值会让创建 Release 直接失败）。
+#   4) LuCI 补丁打不上时输出显式警告，不再静默通过。
+#   5) 产物清单按 target 实际输出收敛为 *.itb（该 target 只出 recovery.itb 与
+#      sysupgrade.itb，不产生 .bin）。
+#
+# 【保留的既有修补】
+#   libffi 3.8.0 的 Build/InstallDev 用通配路径复制 fficonfig.h 会失败，编译前
+#   改为用 find 定位。日志已确认该步生效、libffi 正常编译。
+#
+# 【固件版本号注入编译日期时间与内核版本（第 1 步）】
+#   在「生成目标设备配置」步骤写入 CONFIG_VERSION_NUMBER="<北京时间 年月日-时分>-k<内核版本>"，
+#   经 include/version.mk 的 qstrip 去引号后落到 /etc/openwrt_release 与 LuCI 概览页。
+#
+# 【固件文件名注入编译日期时间与内核版本（第 2 步，本次修正）】
+#   OpenWrt/ImmortalWrt 生成的镜像文件名由 include/image.mk 的 IMG_PREFIX 决定，默认
+#   不含 CONFIG_VERSION_NUMBER，所以只设版本号时「文件名」不会变化。为此在「编译固件」
+#   之后新增一步，把 bin/targets/<target>/<subtarget>/ 下的 *.itb（及 *.bin）重命名为
+#   <原名>-<北京时间 年月日-时分>-k<内核版本>.<扩展名>，并同步重建 sha256sums，
+#   使 Release / Artifact 中的固件文件名自带批次信息。
+# =============================================================================
+
+name: Build-10 TYFZA1 2.5G Firmware
+
+on:
+  # 手动触发（可在界面里选择要编的设备，默认天邑 TYFZA1 2.5G）
+  workflow_dispatch:
+    inputs:
+      device:
+        description: 目标设备
+        required: true
+        default: tianyi_tyfza1_2p5g
+        type: choice
+        options:
+          - tianyi_tyfza1_2p5g
+          - youhua_pt1500_h10_2p5g
+          - youhua_pt1500_h01_2p5g
+  # 打 tag（形如 v1.0）时自动编译并发布 Release
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TARGET: rtl9617c
+  SUBTARGET: generic
+
+jobs:
+  build:
+    name: Build ${{ github.event.inputs.device || 'tianyi_tyfza1_2p5g' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+
+    steps:
+      - name: 释放磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo apt-get clean
+          df -h /
+
+      - name: 检出源码
+        uses: actions/checkout@v4
+
+      - name: 计算发布标签
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ github.event.inputs.device || 'tianyi_tyfza1_2p5g' }}-build${GITHUB_RUN_NUMBER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "本次发布标签：${TAG}"
+
+      - name: 修补 libffi 安装脚本（适配 libffi 3.8.0）
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("package/libs/libffi/Makefile")
+          s = p.read_text()
+          old = "\t$(CP) \\\n\t\t$(PKG_BUILD_DIR)/$(GNU_TARGET_NAME)*/fficonfig.h \\\n\t\t$(1)/usr/include/"
+          new = "\t-find $(PKG_BUILD_DIR) -name fficonfig.h -exec $(CP) {} $(1)/usr/include/ \\;"
+          if old in s:
+              p.write_text(s.replace(old, new))
+              print("libffi Build/InstallDev 已改为用 find 定位 fficonfig.h")
+          else:
+              print("未匹配到 libffi 目标片段（上游可能已修复），跳过")
+          PY
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 \
+            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld \
+            llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd \
+            zlib1g-dev zstd
+
+      - name: 安装 clang-18 工具链（RTL9617C PE 固件 MIPS-I 编译必需）
+        run: |
+          # 添加 apt.llvm.org 官方源并导入签名密钥
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor --yes -o /usr/share/keyrings/apt.llvm.org.gpg
+          echo "deb [signed-by=/usr/share/keyrings/apt.llvm.org.gpg] http://apt.llvm.org/jammy/ llvm-toolchain-jammy-18 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-18.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y clang-18 lld-18 llvm-18 llvm-18-tools
+          echo "--- 校验 PE 固件所需工具链 ---"
+          missing=0
+          for t in clang-18 ld.lld-18 llvm-objcopy-18 llvm-objdump-18; do
+            if command -v "$t" > /dev/null; then
+              echo "OK   $t -> $(command -v "$t")"
+            else
+              echo "::error::缺少 $t，rtl9617c-pe-offload 固件无法编译"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+
+      - name: 安装 Rust 工具链（PON / FTTR 编译需要）
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          source "$HOME/.cargo/env"
+          rustup target add aarch64-unknown-linux-musl
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: 缓存 ccache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.ccache
+            ~/.cache/ccache
+          key: ${{ runner.os }}-ccache-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-
+
+      - name: 更新并安装 feeds
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 应用 LuCI 补丁（可选，失败不阻断）
+        run: |
+          if [ -x ./feeds/rtl9617c/apply-luci-patches.sh ]; then
+            if ./feeds/rtl9617c/apply-luci-patches.sh; then
+              echo "LuCI 补丁已应用"
+            else
+              echo "::warning::LuCI 补丁未应用（补丁与当前锁定的 luci 版本不匹配），不影响固件编译；如需 SoC 温度显示请同步更新补丁"
+            fi
+          else
+            echo "未找到 apply-luci-patches.sh，跳过"
+          fi
+
+      - name: 生成目标设备配置
+        run: |
+          DEVICE="${{ github.event.inputs.device || 'tianyi_tyfza1_2p5g' }}"
+          echo "目标设备：$DEVICE"
+          {
+            echo "CONFIG_TARGET_${TARGET}=y"
+            echo "CONFIG_TARGET_${TARGET}_${SUBTARGET}=y"
+            echo "CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y"
+            echo "CONFIG_CCACHE=y"
+          } >> .config
+
+          # ==== 版本标识：编译日期时间 + 内核版本 ====
+          # 标识串形如 20261209-1226-k6.18.64：
+          #   BUILD_STAMP = 北京时间「年月日-时分」
+          #   KVER        = target 实际内核版本（KERNEL_PATCHVER + generic/kernel-<ver> 的补丁号）
+          # 用途一（固件内版本号）：写入 CONFIG_VERSION_NUMBER，经 include/version.mk 的
+          #   qstrip 去引号后填入 %V，落到 /etc/openwrt_release 与 LuCI 概览页。
+          # 用途二（固件文件名）：导出到 $GITHUB_ENV 的 FW_SUFFIX，供编译后重命名步骤使用。
+          BUILD_STAMP="$(TZ=Asia/Shanghai date '+%Y%m%d-%H%M')"
+          KPATCH="$(sed -n 's/^KERNEL_PATCHVER:=//p' "target/linux/${TARGET}/Makefile" | tr -d '[:space:]')"
+          KSUF=""
+          if [ -n "$KPATCH" ] && [ -f "target/linux/generic/kernel-${KPATCH}" ]; then
+            KSUF="$(sed -n "s/^LINUX_VERSION-${KPATCH}[[:space:]]*=[[:space:]]*//p" "target/linux/generic/kernel-${KPATCH}" | tr -d '[:space:]')"
+          fi
+          KVER="${KPATCH}${KSUF}"
+          [ -n "$KVER" ] || KVER="unknown"
+          sed -i '/^CONFIG_VERSION_NUMBER=/d' .config
+          echo "CONFIG_VERSION_NUMBER=\"${BUILD_STAMP}-k${KVER}\"" >> .config
+          echo "固件版本号将标记为：${BUILD_STAMP}-k${KVER}"
+          # 导出给后续步骤，用于给固件文件名追加同样标识
+          echo "FW_SUFFIX=${BUILD_STAMP}-k${KVER}" >> "$GITHUB_ENV"
+
+          make defconfig
+          grep -q '^CONFIG_VERSION_NUMBER=' .config \
+            || echo "::warning::CONFIG_VERSION_NUMBER 未出现在 .config，版本号将回落为默认值"
+          echo "版本号配置：$(sed -n 's/^CONFIG_VERSION_NUMBER=//p' .config)"
+          grep -q "CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y" .config \
+            || { echo "::error::设备 $DEVICE 未在配置中生效，请检查设备名"; exit 1; }
+          grep "CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_" .config
+
+      - name: 下载软件包源码
+        run: make -j"$(nproc)" download
+
+      - name: 编译固件
+        run: |
+          set -o pipefail
+          mkdir -p logs
+          make -j"$(nproc)" 2>&1 | tee logs/build.log \
+            || make -j1 V=s 2>&1 | tee -a logs/build.log
+
+      - name: 失败时上传编译日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs-${{ github.run_id }}
+          path: logs/
+          if-no-files-found: warn
+
+      - name: 固件文件名追加编译日期时间与内核版本
+        if: success()
+        run: |
+          cd "bin/targets/${TARGET}/${SUBTARGET}"
+          if [ -z "${FW_SUFFIX}" ]; then
+            echo "::warning::FW_SUFFIX 为空，跳过文件名追加"
+            exit 0
+          fi
+          echo "追加后缀：${FW_SUFFIX}"
+          shopt -s nullglob
+          files=( *.itb *.bin )
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::未找到固件产物（*.itb / *.bin）"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            base="${f%.*}"
+            ext="${f##*.}"
+            mv -v "$f" "${base}-${FW_SUFFIX}.${ext}"
+          done
+          # 文件名已变化，重建校验和，避免 sha256sums 与实际文件对不上
+          sha256sum *.itb *.bin > sha256sums
+          echo "--- 重命名后的目录内容 ---"
+          ls -l
+
+      - name: 上传固件产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-${{ env.TARGET }}-${{ github.event.inputs.device || 'tianyi_tyfza1_2p5g' }}
+          path: |
+            bin/targets/rtl9617c/generic/*.itb
+            bin/targets/rtl9617c/generic/sha256sums
+            bin/targets/rtl9617c/generic/profiles.json
+          if-no-files-found: error
+
+      - name: 创建 Release（手动触发或打 tag 时）
+        if: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && success() }}
+        uses: softprops/action-gh-release@v2
+        with:
+          token: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: |
+            bin/targets/rtl9617c/generic/*.itb
+            bin/targets/rtl9617c/generic/sha256sums
+            bin/targets/rtl9617c/generic/profiles.json
