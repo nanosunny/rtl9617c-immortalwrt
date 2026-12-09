@@ -15,7 +15,7 @@
 #   本工作流在编译前把该复制改为用 find 定位 build 目录内的 fficonfig.h，规避硬编码路径。
 # =============================================================================
 
-name: firsttest-ok-Build TYFZA1 2.5G Firmware
+name: firsttest-ok-Build-11 TYFZA1 2.5G Firmware
 
 on:
   # 手动触发（可在界面里选择要编的设备，默认天邑 TYFZA1 2.5G）
