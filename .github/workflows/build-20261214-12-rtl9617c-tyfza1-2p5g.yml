@@ -612,15 +612,6 @@ jobs:
 
           # ==== 新增插件：TUN / socat（含 LuCI 界面） / 挂载点 / DDNS / 网络唤醒 ====
           # 需求：集成 kmod-tun、ddns、挂载点、网络唤醒、socat 及其依赖（本轮移除 OAF）。
-          # 各包来源与依赖如下（均无需额外加源）：
-          #   kmod-tun        —— 基础树 netsupport.mk 的 KernelPackage/tun，随内核同源编译（tun.ko）
-          #   socat           —— packages 源 net/socat
-          #   luci-app-socat  —— socat 图形界面（第三方源，配置入口「网络 → Socat」）
-          #   block-mount     —— 基础树 package/system/block-mount；LuCI「系统 → 挂载点」页面
-          #                      由 luci-mod-system 内置，装上它页面即可用
-          #   luci-app-ddns   —— luci 源；依赖 ddns-scripts（其再依赖 ddns-scripts-services、resolveip、ip）
-          #   luci-app-wol    —— luci 源；依赖 etherwake
-          # 显式写出核心包，便于 defconfig 后逐项校验。
           {
             echo "CONFIG_PACKAGE_kmod-tun=y"                 # TUN/TAP 内核模块（同源同编）
             echo "CONFIG_PACKAGE_socat=y"                    # socat 多用途网络转发
@@ -643,10 +634,6 @@ jobs:
           # ==== DiskMan 磁盘管理器（LuCI 图形界面，含中文）====
           # ImmortalWrt 的 luci 源已收录 applications/luci-app-diskman（0.2.13，Lua 应用，依赖 luci-compat），
           # 本项目 feeds 锁定的 luci 提交里同样存在，无需额外加源，只写插件本体与中文语言包两项即可。
-          # 其 Makefile 的 LUCI_DEPENDS 声明了整套底层工具与内核模块（luci-compat、blkid、e2fsprogs、
-          # parted、smartmontools、dosfstools、kmod-fs-msdos / ntfs3 / exfat、exfat-mkfs、exfat-fsck、
-          # kmod-nls-cp932 / cp936 / cp950，以及默认选中的 btrfs-progs 与 lsblk），
-          # 全部由 make defconfig 自动补齐，不逐个手写，避免包名写错反而报未知符号。
           {
             echo "CONFIG_PACKAGE_luci-app-diskman=y"           # DiskMan 磁盘管理界面（系统 → Disk Man）
             echo "CONFIG_PACKAGE_luci-i18n-diskman-zh-cn=y"    # 界面中文语言包
@@ -659,7 +646,7 @@ jobs:
           } >> .config
 
           # ==== SFTP 服务端（修复手机 CX 文件管理器等客户端 SFTP 报错）====
-          # 与 nanosunny/PonWRT-TYFZA1 的处理方式一致：Dropbear 只做 SSH 登录与 sftp 子系统
+          # Dropbear 只做 SSH 登录与 sftp 子系统
           # 转发，真正的 SFTP 服务端是外部程序 /usr/libexec/sftp-server，由 OpenSSH 提供。
           #   openssh-sftp-server —— 装出 /usr/lib/sftp-server，并软链 /usr/libexec/sftp-server
           #   DROPBEAR_SFTPSERVER —— 打开 Dropbear 的「Support external SFTP server」
@@ -672,15 +659,6 @@ jobs:
           # ==== WireGuard VPN ====
           # 需求：集成与「本次编译内核」同版本的 WireGuard 相关模块。
           # 内核 5.6 起 WireGuard 已并入 Linux 主线，本机内核 6.18，其 wireguard.ko 由内核源码树
-          # drivers/net/wireguard/ 编译而来（见 netsupport.mk 的 KernelPackage/wireguard），
-          # 因此「随固件一起编译」即天然与内核版本一致，不存在 vermagic / magic 不匹配；
-          # 切勿另行 opkg 安装外部预编译的 kmod-wireguard。
-          #   kmod-wireguard        —— 内核模块（随内核同源编译）
-          #   wireguard-tools       —— wg 工具 + netifd 协议脚本（其依赖会自动拉起 kmod-wireguard）
-          #   luci-proto-wireguard  —— LuCI「新建接口选 WireGuard」的协议支持
-          #                            （依赖 ucode / luci-lib-uqr / resolveip，由 defconfig 自动补齐）
-          # 注：内核 ≥5.6 无独立的 luci-app-wireguard 与 wireguard 中文语言包，
-          #     界面协议支持由 luci-proto-wireguard 提供，故不写这两个不存在的包。
           {
             echo "CONFIG_PACKAGE_kmod-wireguard=y"          # 内核模块（同源同编）
             echo "CONFIG_PACKAGE_wireguard-tools=y"         # wg 工具与 netifd 协议脚本
@@ -692,9 +670,6 @@ jobs:
 
           # ==== rtl9617c-packages 全家桶 ====
           # 上游源：https://github.com/crysister/rtl9617c-packages
-          # 这些包全部带 @TARGET_rtl9617c 作用域，本工作流 TARGET=rtl9617c 全部可选。
-          # 只勾「界面 / 服务 / 控制器」主包即可，kmod / 固件 / 工具类子包
-          # 由 make defconfig 按依赖自动拉起（如 kmod-rtl9617c-pe、kmod-rtl9617c-dpi 等）。
           {
             # ---- 光接入 / PON：原生 PON 控制套件 + ONU 全栈 Web 界面 ----
             echo "CONFIG_PACKAGE_rtl9617c-pon-control=y"          # pon-oamd/omcid/identity/status
@@ -840,8 +815,6 @@ jobs:
           done
           # ==== socat 图形界面运行环境校验 ====
           # luci-app-socat 是 Lua CBI 应用，运行时依赖 luci-compat（它会自动拉起
-          # luci-lua-runtime、lua、luci-lib-* 等）。缺失时界面在 LuCI 里打不开或白屏，
-          # 这里显式核验；两包通常由 make defconfig 依依赖自动选中。
           for p in luci-compat luci-lua-runtime; do
             if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
               echo "OK   CONFIG_PACKAGE_${p}=y（socat 图形界面运行环境就绪）"
