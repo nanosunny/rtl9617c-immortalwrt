@@ -53,6 +53,22 @@
 # ★ 本轮移除：OpenAppFilter（OAF）应用过滤插件
 #   不再克隆 package/OpenAppFilter，不再打开 luci-app-oaf / kmod-oaf / appfilter，
 #   内核模块一致性校验也相应去掉 oaf，只保留 WireGuard 与 TUN。
+
+# ★ 修复编译中止：rust 引导下载 CI 预编译 LLVM 失败（404）
+#   现象：make 在 package/compile 阶段中止，日志末尾为
+#     curl: (22) The requested URL returned error: 404
+#     ERROR: failed to download llvm from ci
+#     ERROR: package/feeds/packages/rust [host] failed to build.
+#   原因：本项目选中的 openwrt-fttr 声明了 PKG_BUILD_DEPENDS:=rust/host，于是必须编译
+#     feeds/packages/lang/rust；该包默认带 --set=llvm.download-ci-llvm=true，会去
+#     ci-artifacts.rust-lang.org 下载与本包同一提交号的预编译 LLVM，而这类 CI 产物
+#     会被官方定期删除，一旦过期即 404，rust 编译随即中止（与本轮新增/移除的插件无关）。
+#   修复：新增一步把该值改为 false，改用源码包自带的 src/llvm-project 从源码编译 LLVM。
+#     此即上游 immortalwrt/packages 的官方修法（commit 4c3a649「rust: set
+#     llvm.download-ci-llvm=false」，Fixes #27331）。
+#   代价：rust（含 LLVM）需从源码编译，构建时间明显变长，故把 timeout-minutes 由
+#     350 提到 360（GitHub 托管运行器单作业上限 6 小时），并多清理一些磁盘空间。
+#     若仍超时，可去掉 openwrt-fttr / luci-app-fttr（不再需要 rust，构建显著加快）。
 #
 # ★ 开启 LuCI 网页管理界面
 #   上游 ImmortalWrt 默认的 .config 不含 LuCI，直接编译出来的固件只有 SSH，
@@ -104,7 +120,7 @@
 #   使 Release / Artifact 中的固件文件名自带批次信息。
 # =============================================================================
 
-name: Build-20261213-4 TYFZA1 2.5G Firmware
+name: Build-20261214-5 TYFZA1 2.5G Firmware
 
 on:
   # 手动触发（可在界面里选择要编的设备，默认天邑 TYFZA1 2.5G）
@@ -139,13 +155,16 @@ jobs:
   build:
     name: Build ${{ github.event.inputs.device || 'tianyi_tyfza1_2p5g' }}
     runs-on: ubuntu-22.04
-    timeout-minutes: 350
+    timeout-minutes: 360
 
     steps:
       - name: 释放磁盘空间
         run: |
+          # rust（含 LLVM）改为从源码编译需要更多磁盘空间，这里多清理一些运行器自带的大目录。
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/share/swift /usr/local/go /usr/local/.ghcup /opt/az \
+            /usr/lib/google-cloud-sdk
           sudo apt-get clean
           df -h /
 
@@ -276,6 +295,32 @@ jobs:
             echo "未找到 apply-luci-patches.sh，跳过"
           fi
 
+      - name: 修补 rust 引导配置（规避 CI 预编译 LLVM 下载 404）
+        run: |
+          # feeds/packages/lang/rust/Makefile 默认写死 --set=llvm.download-ci-llvm=true，
+          # 即从 Rust 官方 CI（ci-artifacts.rust-lang.org）下载预编译 LLVM。该类 CI 产物
+          # 会被官方定期删除，一旦过期下载即 404，报错：
+          #   ERROR: failed to download llvm from ci
+          #   ERROR: package/feeds/packages/rust [host] failed to build.
+          # 本项目选中的 openwrt-fttr 声明了 PKG_BUILD_DEPENDS:=rust/host，必然要编 rust。
+          # 修法来自上游 immortalwrt/packages（commit 4c3a649
+          # 「rust: set llvm.download-ci-llvm=false」，Fixes #27331）：改为 false 后，
+          # rust 用源码包内自带的 src/llvm-project 从源码编译 LLVM，不再依赖 CI 产物。
+          RFILE="feeds/packages/lang/rust/Makefile"
+          if [ ! -f "$RFILE" ]; then
+            echo "::error::未找到 $RFILE，无法修补 rust 引导配置"
+            exit 1
+          fi
+          if grep -q -- '--set=llvm.download-ci-llvm=true' "$RFILE"; then
+            sed -i 's/--set=llvm\.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' "$RFILE"
+            echo "已将 llvm.download-ci-llvm 由 true 改为 false（改用源码自带 LLVM 编译）"
+          elif grep -q -- '--set=llvm.download-ci-llvm=false' "$RFILE"; then
+            echo "llvm.download-ci-llvm 已是 false，无需修改"
+          else
+            echo "::warning::$RFILE 中未找到 llvm.download-ci-llvm，上游可能已变更；跳过"
+          fi
+          grep -n 'download-ci-llvm' "$RFILE" || true
+
       - name: 生成目标设备配置
         run: |
           DEVICE="${{ github.event.inputs.device || 'tianyi_tyfza1_2p5g' }}"
@@ -302,9 +347,9 @@ jobs:
           fi
           KVER="${KPATCH}${KSUF}"
           [ -n "$KVER" ] || KVER="unknown"
-          sed -i '/^CONFIG_VERSION_NUMBER=/d' .config
-          echo "CONFIG_VERSION_NUMBER=\"${BUILD_STAMP}-k${KVER}\"" >> .config
-          echo "固件版本号将标记为：${BUILD_STAMP}-k${KVER}"
+          # 注意：CONFIG_VERSION_NUMBER 不是 Kconfig 符号，include/version.mk 直接从 .config
+          # 读取该变量。若在 make defconfig 之前写入，会被重新生成的 .config 丢弃，
+          # 因此这里只做计算，真正写入放到 make defconfig 之后（见下方）。
           # 导出给后续步骤，用于给固件文件名追加同样标识，并作为内核模块版本比对基准
           echo "FW_SUFFIX=${BUILD_STAMP}-k${KVER}" >> "$GITHUB_ENV"
 
@@ -457,9 +502,13 @@ jobs:
           } >> .config
 
           make defconfig
+          # 版本号必须在 make defconfig 之后写入，才能真正保留在最终 .config 中供 version.mk 使用。
+          sed -i '/^CONFIG_VERSION_NUMBER=/d' .config
+          echo "CONFIG_VERSION_NUMBER=\"${BUILD_STAMP}-k${KVER}\"" >> .config
           grep -q '^CONFIG_VERSION_NUMBER=' .config \
-            || echo "::warning::CONFIG_VERSION_NUMBER 未出现在 .config，版本号将回落为默认值"
+            || echo "::warning::CONFIG_VERSION_NUMBER 未写入 .config，版本号将回落为默认值"
           echo "版本号配置：$(sed -n 's/^CONFIG_VERSION_NUMBER=//p' .config)"
+          echo "固件版本号将标记为：${BUILD_STAMP}-k${KVER}"
           grep -q "CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y" .config \
             || { echo "::error::设备 $DEVICE 未在配置中生效，请检查设备名"; exit 1; }
           grep "CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_" .config
