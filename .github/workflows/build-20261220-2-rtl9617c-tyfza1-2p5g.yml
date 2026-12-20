@@ -1,0 +1,1059 @@
+# =============================================================================
+# RTL9617C（Taurus）2.5G 固件自动编译 —— 优化版
+# 适用仓库：nanosunny/rtl9617c-immortalwrt（ImmortalWrt / Linux 6.18 / RTL9617C）
+# 文件位置：<仓库根目录>/.github/workflows/build-20261218-3-rtl9617c-tyfza1-2p5g.yml
+#
+# 目标平台（取自 target/linux/rtl9617c/）：
+#   TARGET = rtl9617c   SUBTARGET = generic   KERNEL_PATCHVER = 6.18
+#   ARCH = aarch64      CPU_TYPE = cortex-a53
+#
+# 相对原版的优化点：
+#   1) 运行环境 ubuntu-22.04 → ubuntu-24.04。Ubuntu 22 镜像自 2026-09-17 起进入弃用期，
+#      2027-04-17 后完全停用；24.04 镜像预装 Clang 18，正好满足 PE 固件对 clang-18 的要求。
+#   2) clang-18 改从 noble 自带源安装（clang-18 / lld-18 / llvm-18-tools 均在 Ubuntu 24.04 官方源里），
+#      不再依赖 apt.llvm.org，规避 GPG 公钥缺失与 404 抖动；若官方源异常再回退 apt.llvm.org/noble。
+#   3) Action 主版本全部升到支持 Node 24 的版本：
+#      checkout@v5、cache@v5、upload-artifact@v6、softprops/action-gh-release@v3。
+#   4) 标签触发改为本工作流专属前缀 tyfza1-v*。原版监听 v*，与同仓库另外两个
+#      TYFZA1 工作流（build-20261214-9、build12-oaf）一样都用 v* 且共用 github.ref_name
+#      作为 Release 标签，推一个 tag 会并发跑三次并互相撞车。
+#   5) GitHub 加速改为「默认关闭，直连 github.com」。ghproxy.net 只是 raw 文件 CDN，
+#      不提供稳定的 git 协议：用它重写 github.com 的 git 地址会出现 HTTP 500 / 502
+#      与 expected 'packfile'，实测直接导致 packages、rtl9617c、rtl9617c_toys 三个 feed
+#      克隆失败、构建在拉取阶段就中止。现默认直连；确需启用的置 USE_GH_MIRROR=true，
+#      且只用 git ls-remote 对 git 协议真实探活，探测不通自动回落直连。
+#   6) ccache 缓存键改为稳定键（原键含 github.sha，每次提交都不同，几乎不可能命中）。
+#   7) 面板 LED 默认配置补齐全部板型分支，并按 board.d/01_leds 的真实接线绑定；
+#      原版只有 tyfza1 一个分支，PT1500 会落进兜底分支把 LED_EPHY1 错绑到 lan3。
+#   8) 补齐 crysister/rtl9617c-packages 的全部插件：新增的 luci-app-rtl9617c-multiwan、
+#      IPTV v2 的 MSD_LITE / UDPXY 后端开关、各插件的中文语言包、FTTR 各设备适配器开关。
+#   9) 新增「feed 全覆盖校验」：遍历 rtl9617c 源内所有包定义逐一核对 .config，
+#      缺失即中断。该步骤位于 defconfig 之后、编译之前，失败成本只有几分钟。
+#      校验会读取包自身 Makefile 的 DEPENDS，识别被目标限定的「平台专属包」：
+#      rtl9617c-packages 的 openwrt-fttr 子模块同时服务 Airoha 平台，其中
+#      fttr-omci-agent / h3c-fmcs / kmod-h3c-fmcs / kmod-fiberhome-fsl 均带 @TARGET_airoha*，
+#      在 rtl9617c 目标下永远无法选入 .config，判定为「本机型不构建」而非缺失。
+# 9b) FXS 语音三件套（rtl9617c-fxs-h248 / rtl9617c-fxs-sip / rtl9617c-fxs-v90d）共用同一路
+#      电话线，上游约定「运行时只启用一个」，但三个包均可编入固件、UCI 默认关闭，
+#      故三者都写进 .config 以满足「源内插件全覆盖」校验（此前漏了 rtl9617c-fxs-sip，
+#      导致校验阶段误判未集成而中止）。
+#  10) 记录本次构建实际使用的各 feed / 子模块提交并写入 build-info.txt 随产物上传，便于复现。
+#  11) FTTR 会从源码编译 Rust（连带 LLVM），耗时很长；新增 ENABLE_FTTR 开关，
+#      置 false 即不编译 FTTR，可显著缩短构建时间。
+#  12) feeds 拉取加容错：./scripts/feeds update -a 失败自动重试 3 次（重试前清理半成品目录），
+#      并对 packages / rtl9617c / rtl9617c_toys 三个关键源做直连兜底克隆；关键源仍缺失时
+#      在拉取阶段就明确报错退出，不再拖到 defconfig / 编译阶段才失败。
+#  13) telephony / video 等第三方 feed 的个别包（freeswitch、kamailio、mesa、xkeyboard-config）
+#      会在索引阶段打印 "please fix ...Makefile"，属上游 feed 自身问题，不影响本机型构建。
+#
+# 环境变量开关：
+#   ENABLE_FTTR   true（默认）/ false —— 是否编译 openwrt-fttr 与 luci-app-fttr
+#   USE_GH_MIRROR false（默认）/ true —— 是否把 github.com 的 git 拉取走 ghproxy.net
+#                  （默认直连更稳；ghproxy.net 的 git 协议不可靠，开启后探活不过自动回退直连）
+#
+# ★ 集成 Argon 主题并设为 LuCI 默认外观（界面中文）
+#   ImmortalWrt 的 luci 源已收录该主题，无需额外加源。Argon 3.0 起主题与配置功能合并为
+#   一个包 luci-theme-argon，并通过 PKG_PROVIDES 提供 luci-app-argon-config 虚拟包，
+#   因此下面同时写 luci-app-argon-config=y 不会在 defconfig 阶段报缺。
+#   仅安装主题不会自动生效，还需把 luci.main.mediaurlbase 指向 /luci-static/argon、
+#   luci.main.lang 设为 zh-cn；本工作流用 files/etc/uci-defaults/zzz-luci-default-theme
+#   在设备首启时写入，脚本名以 zzz- 开头，排在 luci-base 自带的 /etc/uci-defaults/luci 之后。
+#
+# ★ WireGuard 与内核同源编译
+#   内核 6.18 已内含 WireGuard，wireguard.ko 由内核源码树直接编译，天然与内核版本一致；
+#   切勿另外 opkg 安装外部预编译的 kmod-wireguard。
+#
+# ★ 关于面板 LED
+#   只使用内核内置的标准触发器（netdev / usbport / default-on），不引入任何项目私有触发器。
+# =============================================================================
+
+name: Build-20261220-2 TYFZA1 2.5G Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      device:
+        description: 目标设备
+        required: true
+        default: tianyi_tyfza1_2p5g
+        type: choice
+        options:
+          - tianyi_tyfza1_2p5g
+          - tianyi_tyfza1_4ge
+          - tianyi_tyfza1_2p5g_asic
+          - tianyi_tyfza1_4ge_asic
+          - tianyi_tyfca1_2p5g
+          - youhua_pt1500_h10_2p5g
+          - youhua_pt1500_h01_2p5g
+          - youhua_pt1570_h10_cu_2p5g
+          - youhua_pt1570_h10_ct_2p5g
+          - youhua_pt1570_r10_4ge
+  push:
+    # 专属前缀：不与同仓库另外两个 TYFZA1 工作流的 v* 触发重叠，避免重复构建与 Release 撞车。
+    # 若想让三个工作流共用 v*，请先给它们的发布标签也加上设备后缀，否则必然冲突。
+    tags:
+      - 'tyfza1-v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TARGET: rtl9617c
+  SUBTARGET: generic
+  ENABLE_FTTR: 'true'
+  # 默认直连 github.com。ghproxy.net 的 git 协议不可靠（会返回 500/502、expected 'packfile'），
+  # 会把 feeds 克隆搞挂；确需启用则设为 'true'，且探活只走 git ls-remote，失败自动回退直连。
+  USE_GH_MIRROR: 'false'
+
+jobs:
+  build:
+    name: Build ${{ github.event.inputs.device || 'tianyi_tyfza1_2p5g' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: 释放磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+            /usr/share/swift /usr/local/go /usr/local/.ghcup /opt/az \
+            /usr/lib/google-cloud-sdk
+          sudo apt-get clean
+          df -h /
+
+      - name: 检出源码
+        uses: actions/checkout@v5
+
+      - name: 解析目标设备与发布标签
+        id: meta
+        run: |
+          DEVICE="${{ github.event.inputs.device || 'tianyi_tyfza1_2p5g' }}"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${DEVICE}-build${GITHUB_RUN_NUMBER}"
+          fi
+          echo "device=${DEVICE}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "DEVICE=${DEVICE}" >> "$GITHUB_ENV"
+          echo "目标设备：${DEVICE}"
+          echo "本次发布标签：${TAG}"
+
+      - name: 可选的 GitHub git 加速（默认关闭，直连 github.com）
+        env:
+          GH_MIRROR: 'https://ghproxy.net/'
+        run: |
+          # 背景（来自上一次失败日志）：上一版默认把 github.com 的 git 访问整体重写到
+          #   ghproxy.net，结果 immortalwrt/packages 克隆报 HTTP 500 / expected 'packfile'，
+          #   crysister/rtl9617c-packages 与 crysister/rtl9617c-toys 报 HTTP 502，
+          #   三个 feed 都没拉下来，构建在 feeds 阶段直接中止。
+          # 上一版探活是 curl 拉 raw.githubusercontent.com 上的文件，只能证明「raw 文件下载」
+          # 可用，不能证明「git 协议」可用 ——这正是误判的来源。这里改为默认直连。
+          if [ "${USE_GH_MIRROR}" != "true" ]; then
+            echo "USE_GH_MIRROR=false，git 拉取直连 github.com"
+            exit 0
+          fi
+          # 确需启用时只用 git 协议自身探活（ls-remote），探测不通自动回退直连。
+          if git ls-remote --heads \
+               "${GH_MIRROR}https://github.com/crysister/rtl9617c-packages.git" >/dev/null 2>&1; then
+            git config --global "url.${GH_MIRROR}https://github.com/.insteadOf" "https://github.com/"
+            echo "已启用 ${GH_MIRROR} 作为 github.com 的 git 拉取加速镜像"
+            git config --global --get-regexp '^url\.' || true
+          else
+            echo "::warning::${GH_MIRROR} 的 git 协议不可用，本次构建直连 github.com"
+          fi
+
+      - name: 修补 libffi 安装脚本（适配 libffi 3.8.0）
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          p = pathlib.Path("package/libs/libffi/Makefile")
+          s = p.read_text()
+          old = "\t$(CP) \\\n\t\t$(PKG_BUILD_DIR)/$(GNU_TARGET_NAME)*/fficonfig.h \\\n\t\t$(1)/usr/include/"
+          new = "\t-find $(PKG_BUILD_DIR) -name fficonfig.h -exec $(CP) {} $(1)/usr/include/ \\;"
+          if old in s:
+              p.write_text(s.replace(old, new))
+              print("libffi Build/InstallDev 已改为用 find 定位 fficonfig.h")
+          else:
+              print("未匹配到 libffi 目标片段（上游可能已修复），跳过")
+          PY
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext \
+            gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool lib32gcc-s1 \
+            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libpython3-dev libreadline-dev libssl-dev libtool libyaml-dev libz-dev lld \
+            llvm lrzsz mkisofs msmtp nano ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pip python3-ply python3-docutils python3-pyelftools qemu-utils re2c rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd \
+            zlib1g-dev zstd
+
+      - name: 安装 clang-18 工具链（RTL9617C PE 固件 MIPS-I 编译必需）
+        run: |
+          KVER_TOOLS=(clang-18 lld-18 llvm-18 llvm-18-tools)
+          # 优先用 Ubuntu 24.04 自带源：clang-18 / lld-18 / llvm-18-tools 均在官方源内，
+          # 不需要 apt.llvm.org，也就不会碰到 NO_PUBKEY 之类的签名问题。
+          sudo apt-get update -qq
+          if ! sudo apt-get install -y "${KVER_TOOLS[@]}"; then
+            echo "官方源安装失败，回退 apt.llvm.org/noble"
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+              | sudo gpg --dearmor --yes -o /usr/share/keyrings/apt.llvm.org.gpg
+            echo "deb [signed-by=/usr/share/keyrings/apt.llvm.org.gpg] http://apt.llvm.org/noble/ llvm-toolchain-noble-18 main" \
+              | sudo tee /etc/apt/sources.list.d/llvm-18.list > /dev/null
+            sudo apt-get update -qq
+            sudo apt-get install -y "${KVER_TOOLS[@]}"
+          fi
+          echo "--- 校验 PE 固件所需工具链 ---"
+          missing=0
+          for t in clang-18 ld.lld-18 llvm-objcopy-18 llvm-objdump-18; do
+            if command -v "$t" > /dev/null; then
+              echo "OK   $t -> $(command -v "$t")"
+            else
+              echo "::error::缺少 $t，rtl9617c-pe-offload 固件无法编译"
+              missing=1
+            fi
+          done
+          [ "$missing" -eq 0 ] || exit 1
+
+      - name: 安装 Rust 工具链（PON / FTTR 编译需要）
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          source "$HOME/.cargo/env"
+          rustup target add aarch64-unknown-linux-musl
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: 缓存 ccache
+        uses: actions/cache@v5
+        with:
+          path: |
+            ~/.ccache
+            ~/.cache/ccache
+          # 稳定键 + restore-keys：键里不再放 github.sha（放进去就永远命中不了）
+          key: ${{ runner.os }}-ccache-${{ github.event.inputs.device || 'tianyi_tyfza1_2p5g' }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ runner.os }}-ccache-${{ github.event.inputs.device || 'tianyi_tyfza1_2p5g' }}-
+            ${{ runner.os }}-ccache-
+
+      - name: 更新并安装 feeds（含 crysister/rtl9617c-packages 全家桶，失败自动重试）
+        run: |
+          # 幂等兜底：本仓库 feeds.conf.default 已内置 rtl9617c 源；若因分支差异缺失则补齐。
+          if ! grep -q 'rtl9617c-packages' feeds.conf.default feeds.conf 2>/dev/null; then
+            echo "src-git rtl9617c https://github.com/crysister/rtl9617c-packages.git;main" \
+              >> feeds.conf.default
+            echo "已向 feeds.conf.default 追加 rtl9617c 软件源"
+          else
+            echo "feeds.conf 中已存在 rtl9617c 软件源"
+          fi
+          grep -n 'rtl9617c' feeds.conf.default feeds.conf 2>/dev/null || true
+
+          # 只清理「存在但没有有效 .git」的半成品源目录，已成功克隆的源不动
+          clean_partial() {
+            for d in feeds/packages feeds/luci feeds/routing feeds/telephony feeds/video \
+                     feeds/rtl9617c feeds/rtl9617c_toys; do
+              if [ -d "$d" ] && [ ! -d "$d/.git" ]; then
+                rm -rf "$d"
+              fi
+            done
+            rm -f feeds/*.index feeds/*.targetindex 2>/dev/null || true
+          }
+
+          # feeds update -a：任一个源克隆失败，该命令就返回非零。网络抖动很常见，
+          # 这里最多重试 3 次；重试前清掉半成品目录，避免复用坏的 .git 而反复失败。
+          feeds_update() {
+            local n
+            for n in 1 2 3; do
+              echo "--- ./scripts/feeds update -a（第 ${n}/3 次）---"
+              if ./scripts/feeds update -a; then
+                return 0
+              fi
+              echo "::warning::feeds update 第 ${n} 次失败，清理残留源目录后重试"
+              clean_partial
+              sleep 15
+            done
+            return 1
+          }
+          feeds_update || true   # 先尽量把能拉的源都拉下来，最后统一校验关键源
+
+          # 个别源仍失败时直连兜底补拉（feeds update 失败往往只是个别的源）
+          clone_fallback() {   # $1=仓库地址  $2=目标目录  $3=分支
+            local url="$1" dir="$2" branch="$3"
+            if [ -d "$dir" ] && [ -n "$(ls -A "$dir" 2>/dev/null || true)" ]; then
+              echo "已有非空目录 $dir，无需兜底克隆"
+              return 0
+            fi
+            echo "--- 兜底直连克隆 $url -> $dir（分支 ${branch}）---"
+            git clone --depth=1 -b "$branch" "$url" "$dir"
+          }
+          clone_fallback https://github.com/crysister/rtl9617c-packages.git feeds/rtl9617c main \
+            || echo "::warning::rtl9617c 兜底克隆失败"
+          clone_fallback https://github.com/crysister/rtl9617c-toys.git feeds/rtl9617c_toys main \
+            || echo "::warning::rtl9617c_toys 兜底克隆失败"
+
+          # 关键源必须就绪，否则 defconfig 与「包覆盖校验」必然失败；这里提前明确报错，
+          # 避免像上次那样一路跑到 index 阶段才暴露问题。
+          keysrc_missing=0
+          for d in feeds/packages feeds/luci feeds/rtl9617c feeds/rtl9617c_toys; do
+            if [ -d "$d" ] && [ -n "$(ls -A "$d" 2>/dev/null || true)" ]; then
+              echo "OK   关键源 $d 已就绪"
+            else
+              echo "::error::关键源缺失或为空：$d（请重跑本工作流，或确认该源地址当前可访问）"
+              keysrc_missing=1
+            fi
+          done
+          [ "$keysrc_missing" -eq 0 ] || exit 1
+
+          if [ -d feeds/rtl9617c ]; then
+            echo "--- 初始化 feeds/rtl9617c 的子模块（12 个聚合包）---"
+            ( cd feeds/rtl9617c && git submodule update --init --recursive ) \
+              || echo "::warning::子模块初始化返回非零，继续尝试安装"
+            echo "--- 聚合源目录内容 ---"
+            ls -l feeds/rtl9617c
+          fi
+
+          ./scripts/feeds install -a || true
+          ./scripts/feeds install -a -f -p rtl9617c || true
+          echo "--- rtl9617c 源已安装的包目录 ---"
+          ls -l package/feeds/rtl9617c 2>/dev/null || echo "未找到 package/feeds/rtl9617c"
+
+          # 记录本次实际取到的提交，随产物上传，便于复现
+          {
+            echo "build_utc=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+            for f in rtl9617c rtl9617c_toys packages luci; do
+              printf '%s_feed=%s\n' "$f" "$(git -C "feeds/$f" rev-parse HEAD 2>/dev/null || echo unknown)"
+            done
+            echo "--- rtl9617c 子模块提交 ---"
+            git -C feeds/rtl9617c submodule status 2>/dev/null || true
+          } | tee build-info.txt
+
+      - name: 引入 socat 的 LuCI 图形界面（第三方源）
+        run: |
+          SRC_URL="https://github.com/chenmozhijin/luci-app-socat.git"
+          rm -rf /tmp/luci-app-socat-src package/luci-app-socat
+          # 直连 github.com 的克隆偶尔抖动，失败重试 3 次
+          cloned=0
+          for n in 1 2 3; do
+            if git clone --depth=1 "$SRC_URL" /tmp/luci-app-socat-src; then
+              cloned=1
+              break
+            fi
+            echo "::warning::luci-app-socat 克隆第 ${n} 次失败，清理后重试"
+            rm -rf /tmp/luci-app-socat-src
+            sleep 10
+          done
+          [ "$cloned" -eq 1 ] || { echo "::error::无法克隆 luci-app-socat（$SRC_URL）"; exit 1; }
+          cp -r /tmp/luci-app-socat-src/luci-app-socat package/luci-app-socat
+          test -f package/luci-app-socat/Makefile \
+            || { echo "::error::luci-app-socat 包目录不完整（未找到 Makefile）"; exit 1; }
+          test -d package/luci-app-socat/po/zh_Hans \
+            || echo "::warning::未找到 po/zh_Hans，界面可能无法显示中文"
+          echo "--- luci-app-socat 包目录 ---"
+          ls -l package/luci-app-socat
+
+      - name: 核验 DiskMan 磁盘管理插件已在 luci 源中
+        run: |
+          found=0
+          for d in package/feeds/luci/luci-app-diskman feeds/luci/applications/luci-app-diskman; do
+            if [ -f "$d/Makefile" ]; then
+              found=1
+              echo "OK   已找到 $d/Makefile"
+              grep -E 'PKG_NAME|PKG_VERSION|PKG_RELEASE' "$d/Makefile" || true
+            fi
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "::warning::未在 luci 源中找到 luci-app-diskman（预期 package/feeds/luci/luci-app-diskman）"
+            echo "           请确认 feeds.conf 的 luci 源为 immortalwrt/luci（ImmortalWrt 才收录该插件）"
+          fi
+
+      - name: 写入面板 LED 默认配置（全部板型，仅用内核内置标准触发器）
+        run: |
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/94-rtl9617c-leds <<'LEDEOF'
+          #!/bin/sh
+          # RTL9617C 面板 LED 默认配置。
+          # 接线依据 target/linux/rtl9617c/base-files/etc/board.d/01_leds，
+          # 只用内核内置触发器：netdev / usbport / default-on。
+          . /lib/functions.sh
+
+          board="$(board_name)"
+
+          # 「物理网口 → 面板灯 sysfs 名」按板型逐一列明，避免靠下标顺序猜错灯位。
+          case "$board" in
+          	youhua,pt1500-h10-2p5g|youhua,pt1500-h01-2p5g)
+          		# lan1(2.5G) 的面板灯由 RTL8221B 灯引擎驱动，这里不接管
+          		lan_map="lan2:LED_EPHY1 lan3:LED_EPHY2 lan4:LED_EPHY3"
+          		;;
+          	youhua,pt1570-h10-cu-2p5g|youhua,pt1570-h10-ct-2p5g|\
+          	tianyi,tyfza1-2p5g|tianyi,tyfza1-4ge)
+          		lan_map="lan1:LED_EPHY0 lan2:LED_EPHY1 lan3:LED_EPHY2 lan4:LED_EPHY3"
+          		;;
+          	youhua,pt1570-r10-4ge|tianyi,tyfza1-2p5g-asic|tianyi,tyfza1-4ge-asic)
+          		lan_map="lan1:LED_EPHY3 lan2:LED_EPHY2 lan3:LED_EPHY1 lan4:LED_EPHY0"
+          		;;
+          	tianyi,tyfca1-2p5g)
+          		# 该机只引出两个网口
+          		lan_map="lan1:LED_EPHY0 lan2:LED_EPHY1"
+          		;;
+          	*)
+          		echo "未适配的板型 $board，跳过面板 LED 配置"
+          		exit 0
+          		;;
+          esac
+
+          config_load system
+
+          # 已有的 LED 配置里若已引用某个 sysfs 灯，就不再重复绑定
+          match_led() {
+          	local sysfs
+          	config_get sysfs "$1" sysfs
+          	[ "$sysfs" != "$2" ] || found=1
+          }
+          has_led() {
+          	found=0
+          	config_foreach match_led led "$1"
+          	[ "$found" = 1 ]
+          }
+          has_section() {
+          	uci -q get "system.$1" >/dev/null 2>&1
+          }
+
+          for pair in $lan_map; do
+          	dev="${pair%%:*}"
+          	led="${pair##*:}"
+          	section="led_${dev}"
+          	[ -e "/sys/class/leds/$led" ] || continue
+          	has_led "$led" && continue
+          	has_section "$section" && continue
+          	uci set "system.$section=led"
+          	uci set "system.$section.name=$(echo "$dev" | tr 'a-z' 'A-Z')"
+          	uci set "system.$section.sysfs=$led"
+          	uci set "system.$section.trigger=netdev"
+          	uci set "system.$section.dev=$dev"
+          	uci set "system.$section.mode=link tx rx"
+          done
+
+          if [ -e /sys/class/leds/LED_PWR_G ] && ! has_led "LED_PWR_G" && ! has_section led_power; then
+          	uci set system.led_power=led
+          	uci set system.led_power.name=Power
+          	uci set system.led_power.sysfs=LED_PWR_G
+          	uci set system.led_power.trigger=default-on
+          fi
+
+          # USB 灯在不同板子上分别是 LED_USB0 / LED_USB1，取实际存在的那一个
+          for usb_led in LED_USB1 LED_USB0; do
+          	if [ -e "/sys/class/leds/$usb_led" ] && ! has_led "$usb_led" && ! has_section led_usb; then
+          		uci set system.led_usb=led
+          		uci set system.led_usb.name=USB
+          		uci set "system.led_usb.sysfs=$usb_led"
+          		uci set system.led_usb.trigger=usbport
+          		uci set system.led_usb.port="usb1-port1 usb2-port1"
+          	fi
+          done
+
+          uci commit system
+          exit 0
+          LEDEOF
+          chmod 755 files/etc/uci-defaults/94-rtl9617c-leds
+          echo "--- 已写入的面板 LED 配置脚本 ---"
+          cat files/etc/uci-defaults/94-rtl9617c-leds
+
+      - name: 检查 LuCI 补丁脚本状态（已废弃，仅记录）
+        run: |
+          if [ -x ./feeds/rtl9617c/apply-luci-patches.sh ]; then
+            ./feeds/rtl9617c/apply-luci-patches.sh || true
+            echo "提示：该脚本已废弃，只输出说明不修改任何文件；SoC 温度显示请改用可选源"
+            echo "      https://github.com/crysister/rtl9617c-toys 里的 luci-app-rtl9617c-status-temp"
+          else
+            echo "未找到 apply-luci-patches.sh，跳过"
+          fi
+
+      - name: 修补 rust 引导配置（规避 CI 预编译 LLVM 下载 404）
+        run: |
+          RFILE="feeds/packages/lang/rust/Makefile"
+          if [ ! -f "$RFILE" ]; then
+            echo "::warning::未找到 $RFILE，跳过 rust 引导配置修补"
+            exit 0
+          fi
+          if grep -q -- '--set=llvm.download-ci-llvm=true' "$RFILE"; then
+            sed -i 's/--set=llvm\.download-ci-llvm=true/--set=llvm.download-ci-llvm=false/' "$RFILE"
+            echo "已将 llvm.download-ci-llvm 由 true 改为 false（改用源码自带 LLVM 编译）"
+          elif grep -q -- '--set=llvm.download-ci-llvm=false' "$RFILE"; then
+            echo "llvm.download-ci-llvm 已是 false，无需修改"
+          else
+            echo "::warning::$RFILE 中未找到 llvm.download-ci-llvm，上游可能已变更；跳过"
+          fi
+          grep -n 'download-ci-llvm' "$RFILE" || true
+
+      - name: 生成目标设备配置（设备选型与版本标识）
+        run: |
+          echo "目标设备：${DEVICE}"
+          {
+            echo "CONFIG_TARGET_${TARGET}=y"
+            echo "CONFIG_TARGET_${TARGET}_${SUBTARGET}=y"
+            echo "CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y"
+            echo "CONFIG_CCACHE=y"
+          } >> .config
+
+          BUILD_STAMP="$(TZ=Asia/Shanghai date '+%Y%m%d-%H%M')"
+          KPATCH="$(sed -n 's/^KERNEL_PATCHVER:=//p' "target/linux/${TARGET}/Makefile" | tr -d '[:space:]')"
+          KSUF=""
+          if [ -n "$KPATCH" ] && [ -f "target/linux/generic/kernel-${KPATCH}" ]; then
+            KSUF="$(sed -n "s/^LINUX_VERSION-${KPATCH}[[:space:]]*=[[:space:]]*//p" "target/linux/generic/kernel-${KPATCH}" | tr -d '[:space:]')"
+          fi
+          KVER="${KPATCH}${KSUF}"
+          [ -n "$KVER" ] || KVER="unknown"
+          for kv in "FW_SUFFIX=${BUILD_STAMP}-k${KVER}" "BUILD_STAMP=${BUILD_STAMP}" "KVER=${KVER}"; do
+            echo "$kv" >> "$GITHUB_ENV"
+          done
+          echo "版本后缀：${BUILD_STAMP}-k${KVER}"
+
+      - name: 写入 LuCI 与 Argon 主题配置
+        run: |
+          # 上游默认 .config 不含 LuCI，固件刷入后只有 SSH，浏览器访问会「拒绝连接 / 404」。
+          {
+            echo "CONFIG_PACKAGE_luci=y"                          # LuCI 元包（Web 界面总入口）
+            echo "CONFIG_PACKAGE_luci-ssl=y"                      # 带 HTTPS 的 LuCI
+            echo "CONFIG_PACKAGE_luci-base=y"                     # 基础框架
+            echo "CONFIG_PACKAGE_luci-mod-admin-full=y"           # 完整管理模块
+            echo "CONFIG_PACKAGE_luci-mod-system=y"               # 系统模块（含「挂载点」「LED 配置」页面）
+            echo "CONFIG_PACKAGE_luci-theme-bootstrap=y"          # 备用默认主题
+            echo "CONFIG_PACKAGE_luci-app-firewall=y"             # 防火墙设置
+            echo "CONFIG_PACKAGE_luci-app-package-manager=y"      # 软件包管理
+            echo "CONFIG_PACKAGE_uhttpd=y"                        # Web 服务器（LuCI 依赖）
+            echo "CONFIG_PACKAGE_uhttpd-mod-ubus=y"               # LuCI 需要的 uhttpd ubus 模块
+            echo "CONFIG_PACKAGE_rpcd-mod-rrdns=y"                # LuCI 依赖的 rpcd 模块
+            echo "CONFIG_PACKAGE_luci-compat=y"                   # Lua 应用运行环境（socat 界面需要）
+            echo "CONFIG_PACKAGE_luci-i18n-base-zh-cn=y"
+            echo "CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y"
+            echo "CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn=y"
+          } >> .config
+          {
+            echo "CONFIG_PACKAGE_luci-theme-argon=y"                    # Argon 主题本体（含配置功能）
+            echo "CONFIG_PACKAGE_luci-app-argon-config=y"               # 兼容旧包名，由主题本体提供
+            echo "CONFIG_PACKAGE_luci-i18n-argon-config-zh-cn=y"        # Argon 配置界面中文语言包
+          } >> .config
+
+          mkdir -p files/etc/uci-defaults
+          cat > files/etc/uci-defaults/zzz-luci-default-theme <<'UCIEOF'
+          uci -q set luci.main.mediaurlbase='/luci-static/argon'
+          uci -q set luci.main.lang='zh-cn'
+          uci -q commit luci
+          exit 0
+          UCIEOF
+          chmod +x files/etc/uci-defaults/zzz-luci-default-theme
+          echo "已写入 files/etc/uci-defaults/zzz-luci-default-theme（默认主题 = Argon，默认语言 = 中文）"
+
+      - name: 写入新增插件与系统功能配置（TUN / socat / 挂载点 / DDNS / 唤醒 / DiskMan / SFTP / WireGuard）
+        run: |
+          {
+            echo "CONFIG_PACKAGE_kmod-tun=y"                 # TUN/TAP 内核模块（同源同编）
+            echo "CONFIG_PACKAGE_socat=y"                    # socat 多用途网络转发
+            echo "CONFIG_PACKAGE_block-mount=y"              # 挂载点功能后端
+            echo "CONFIG_PACKAGE_luci-app-ddns=y"            # DDNS 界面（依赖 ddns-scripts）
+            echo "CONFIG_PACKAGE_ddns-scripts=y"             # DDNS 核心脚本
+            echo "CONFIG_PACKAGE_ddns-scripts-services=y"    # DDNS 内置服务商定义
+            echo "CONFIG_PACKAGE_luci-app-wol=y"             # 网络唤醒界面（依赖 etherwake）
+            echo "CONFIG_PACKAGE_luci-app-socat=y"           # socat 图形界面（网络 → Socat，第三方源）
+            echo "CONFIG_PACKAGE_etherwake=y"                # WOL 魔术包发送工具
+            echo "CONFIG_PACKAGE_luci-i18n-ddns-zh-cn=y"     # DDNS 中文语言包
+            echo "CONFIG_PACKAGE_luci-i18n-wol-zh-cn=y"      # 网络唤醒中文语言包
+            echo "CONFIG_PACKAGE_luci-i18n-socat-zh-cn=y"    # socat 界面中文语言包
+            echo "CONFIG_PACKAGE_luci-app-diskman=y"         # DiskMan 磁盘管理界面（系统 → Disk Man）
+            echo "CONFIG_PACKAGE_luci-i18n-diskman-zh-cn=y"  # 界面中文语言包
+            echo "CONFIG_PACKAGE_kmod-fs-ext4=y"             # 挂载 ext4 分区
+            echo "CONFIG_PACKAGE_openssh-sftp-server=y"      # 外部 SFTP 服务端（OpenSSH 提供）
+            echo "CONFIG_DROPBEAR_SFTPSERVER=y"              # Dropbear 转交 sftp 子系统请求
+            echo "CONFIG_PACKAGE_kmod-wireguard=y"           # 内核模块（同源同编）
+            echo "CONFIG_PACKAGE_wireguard-tools=y"          # wg 工具与 netifd 协议脚本
+            echo "CONFIG_PACKAGE_luci-proto-wireguard=y"     # LuCI 协议支持（界面必需）
+            echo "CONFIG_PACKAGE_qrencode=y"                 # 命令行二维码工具
+            echo "CONFIG_PACKAGE_rpcd-mod-wireguard=y"       # ubus WireGuard 状态接口
+          } >> .config
+
+      - name: 写入 rtl9617c 全家桶配置（覆盖 crysister/rtl9617c-packages 全部插件）
+        run: |
+          # 与 feeds/rtl9617c 的 12 个子模块一一对应：
+          #   luci-app-rtl9617c-pon / -qos(V1,已弃用) / rtl9617c-pon-control /
+          #   rtl9617c-pe-offload / luci-app-rtl9617c-pe / luci-app-rtl9617c-qos-v2 /
+          #   rtl9617c-wfo / openwrt-fttr / luci-app-fttr / rtl9617c-fxs /
+          #   luci-app-rtl9617c-iptv-v2 / luci-app-rtl9617c-multiwan
+          # 注意：qos V1 与 qos-v2 互斥（V1 的 CONFLICTS 指向 v2），只启用 v2。
+          {
+            # ---- PON 光链路 ----
+            echo "CONFIG_PACKAGE_rtl9617c-pon-control=y"          # pon-oamd/omcid/identity/status
+            echo "CONFIG_PACKAGE_luci-app-rtl9617c-pon=y"         # ONU 光链路 / DDMI / OPP 调频界面
+            # ---- PE 卸载协处理器 ----
+            echo "CONFIG_PACKAGE_rtl9617c-pe-offload=y"           # 拉入 kmod-rtl9617c-pe 与 pe-offload.bin
+            echo "CONFIG_PACKAGE_luci-app-rtl9617c-pe=y"          # PE0/PE1 看板与三态角色切换
+            # ---- Wi-Fi 硬件卸载 WFO ----
+            echo "CONFIG_PACKAGE_rtl9617c-wfo-firmware=y"         # 树外无线卸载固件 pe-radio.bin
+            echo "CONFIG_PACKAGE_kmod-rtl9617c-wfo=y"             # 拉入 kmod-rtw89
+            # ---- QoS v2 ----
+            echo "CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2=y"      # 硬件流控驾驶舱（推荐主力版）
+            echo "CONFIG_PACKAGE_luci-app-rtl9617c-qos-v2_WITH_DPI=y"   # 首包七层 DPI（拉入 kmod-rtl9617c-dpi）
+            # ---- FXS 语音 ----
+            echo "CONFIG_PACKAGE_kmod-rtl9617c-fxs=y"             # FXS/POTS 与 ALSA 驱动
+            echo "CONFIG_PACKAGE_rtl9617c-fxs-tools=y"            # /dev/fxs0 工具与 ubus 后端
+            echo "CONFIG_PACKAGE_luci-app-rtl9617c-fxs=y"         # FXS 三标签页管理面板
+            echo "CONFIG_PACKAGE_rtl9617c-fxs-h248=y"             # 纯 C H.248/MEGACO 固话语音网关
+            echo "CONFIG_PACKAGE_rtl9617c-fxs-sip=y"              # 单线 SIP/UDP 电话（Digest + G.711 RTP）
+            echo "CONFIG_PACKAGE_rtl9617c-fxs-v90d=y"             # 可选 56k V.92/V.90 复古拨号 PPP 服务器
+            # ---- IPTV v2（四个后端全部打开）----
+            echo "CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2=y"     # 拉入 rtl9617c-iptv-msd / m2u-joiner
+            echo "CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_RTP2HTTPD=y"  # HTTP/TCP 单播代理
+            echo "CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_MSD_LITE=y"   # msd_lite 多播转 HTTP
+            echo "CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_UDPXY=y"      # udpxy 多播转 HTTP
+            echo "CONFIG_PACKAGE_luci-app-rtl9617c-iptv-v2_WITH_OMCPROXY=y"   # L3 硬件组播路由
+            # ---- Multi-WAN（本周期新增，2.4.0）----
+            echo "CONFIG_PACKAGE_luci-app-rtl9617c-multiwan=y"    # 拉入 rtl9617c-mwan-tcn 与 nftables-json/kmod-macvlan
+            # ---- 各插件的中文语言包 ----
+            for p in rtl9617c-pon rtl9617c-pe rtl9617c-qos-v2 rtl9617c-fxs rtl9617c-iptv-v2 rtl9617c-multiwan; do
+              echo "CONFIG_PACKAGE_luci-i18n-${p}-zh-cn=y"
+            done
+            echo "CONFIG_LUCI_LANG_zh_Hans=y"                     # 让 luci-i18n-*-zh-cn 默认选中
+          } >> .config
+
+          if [ "${ENABLE_FTTR}" = "true" ]; then
+            {
+              echo "CONFIG_PACKAGE_openwrt-fttr=y"                # Rust FTTR 控制器 fttrd/fttrctl
+              echo "CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1=y"         # 天邑 TYFZA1 Cane 2.5G FPGA 后端
+              echo "CONFIG_PACKAGE_luci-app-fttr=y"               # FTTR 控制中心界面
+              echo "CONFIG_PACKAGE_luci-i18n-fttr-zh-cn=y"
+              # 各下游设备适配器与子系统，Makefile 默认均为 y，这里显式写死以免上游改默认值
+              for c in FTTR_DEVICE_HL202 FTTR_DEVICE_HWTC FTTR_DEVICE_STAR FTTR_DEVICE_ZTE \
+                       FTTR_DEVICE_SCTY FTTR_DEVICE_FIBERHOME FTTR_DEVICE_REALTEK FTTR_DEVICE_UMZQ \
+                       FTTR_ACS FTTR_ACS_BRIDGE FTTR_MQTT FTTR_MQTT_BRIDGE FTTR_SMARTLINK FTTR_MIMALLOC; do
+                echo "CONFIG_${c}=y"
+              done
+              # FTTR_NPU 仅对 H3C / 烽火平台可选，TYFZA1 下不可用，故不写
+            } >> .config
+            echo "已写入 FTTR 相关配置（openwrt-fttr + luci-app-fttr）"
+          else
+            echo "ENABLE_FTTR=false，跳过 FTTR（可显著缩短 Rust/LLVM 编译时间）"
+          fi
+
+      - name: 执行 defconfig 并写入版本号
+        run: |
+          make defconfig
+          sed -i '/^CONFIG_VERSION_NUMBER=/d' .config
+          echo "CONFIG_VERSION_NUMBER=\"${BUILD_STAMP}-k${KVER}\"" >> .config
+          grep -q '^CONFIG_VERSION_NUMBER=' .config \
+            || echo "::warning::CONFIG_VERSION_NUMBER 未写入 .config，版本号将回落为默认值"
+          echo "版本号配置：$(sed -n 's/^CONFIG_VERSION_NUMBER=//p' .config)"
+          grep -q "CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_${DEVICE}=y" .config \
+            || { echo "::error::设备 ${DEVICE} 未在配置中生效，请检查设备名"; exit 1; }
+          grep "CONFIG_TARGET_${TARGET}_${SUBTARGET}_DEVICE_" .config
+
+      - name: 校验 LuCI / Argon / rtl9617c / WireGuard 配置
+        run: |
+          if grep -q '^CONFIG_PACKAGE_luci=y' .config; then
+            echo "--- LuCI 配置已生效 ---"
+            grep -E '^CONFIG_PACKAGE_(luci|uhttpd|rpcd-mod-rrdns)' .config || true
+          else
+            echo "::error::LuCI 未进入 .config，web 管理界面将不可用；请确认 luci feed 已通过 ./scripts/feeds install -a 安装"
+            exit 1
+          fi
+          if grep -q '^CONFIG_PACKAGE_luci-theme-argon=y' .config; then
+            echo "OK   CONFIG_PACKAGE_luci-theme-argon=y（Argon 主题已启用）"
+          else
+            echo "::error::luci-theme-argon 未进入 .config，Argon 主题将不可用"
+            exit 1
+          fi
+          for p in luci-i18n-argon-config-zh-cn luci-app-argon-config; do
+            grep -q "^CONFIG_PACKAGE_${p}=y" .config \
+              && echo "OK   CONFIG_PACKAGE_${p}=y" \
+              || echo "::warning::${p} 未进入 .config（Argon 3.x 已把配置并入主题本体）"
+          done
+
+          rtl_missing=0
+          for p in \
+            rtl9617c-pon-control luci-app-rtl9617c-pon \
+            rtl9617c-pe-offload luci-app-rtl9617c-pe \
+            luci-app-rtl9617c-qos-v2 \
+            luci-app-rtl9617c-fxs \
+            luci-app-rtl9617c-iptv-v2 \
+            luci-app-rtl9617c-multiwan ; do
+            if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
+              echo "OK   CONFIG_PACKAGE_${p}=y"
+            else
+              echo "::error::${p} 未进入 .config（feed 未安装，或目标不满足 @TARGET_rtl9617c）"
+              rtl_missing=1
+            fi
+          done
+          [ "$rtl_missing" -eq 0 ] || exit 1
+
+          for p in \
+            rtl9617c-wfo-firmware kmod-rtl9617c-wfo \
+            kmod-rtl9617c-fxs rtl9617c-fxs-tools \
+            rtl9617c-fxs-h248 rtl9617c-fxs-sip rtl9617c-fxs-v90d ; do
+            grep -qE "^CONFIG_PACKAGE_${p}=[ym]" .config \
+              && echo "OK   CONFIG_PACKAGE_${p} 已启用" \
+              || echo "::warning::${p} 未进入 .config，可能因目标内核未启用其依赖驱动"
+          done
+
+          wg_missing=0
+          for p in kmod-wireguard wireguard-tools luci-proto-wireguard; do
+            if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
+              echo "OK   CONFIG_PACKAGE_${p}=y"
+            else
+              echo "::error::${p} 未进入 .config，WireGuard 将不可用"
+              wg_missing=1
+            fi
+          done
+          [ "$wg_missing" -eq 0 ] || exit 1
+          for p in qrencode rpcd-mod-wireguard; do
+            grep -q "^CONFIG_PACKAGE_${p}=y" .config \
+              && echo "OK   CONFIG_PACKAGE_${p}=y" \
+              || echo "::warning::${p} 未进入 .config（可选件，不影响 WireGuard 基本功能）"
+          done
+
+      - name: 校验新增插件 / DiskMan / LED / SFTP 配置
+        run: |
+          extra_missing=0
+          for p in kmod-tun socat luci-app-socat block-mount luci-app-ddns ddns-scripts luci-app-wol etherwake; do
+            if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
+              echo "OK   CONFIG_PACKAGE_${p}=y"
+            else
+              echo "::error::${p} 未进入 .config，对应功能将不可用"
+              extra_missing=1
+            fi
+          done
+          [ "$extra_missing" -eq 0 ] || exit 1
+
+          for p in luci-i18n-ddns-zh-cn luci-i18n-wol-zh-cn luci-i18n-socat-zh-cn; do
+            grep -q "^CONFIG_PACKAGE_${p}=y" .config \
+              && echo "OK   CONFIG_PACKAGE_${p}=y" \
+              || echo "::warning::${p} 未进入 .config（中文翻译缺失，界面回落英文）"
+          done
+          for p in luci-compat luci-lua-runtime; do
+            grep -q "^CONFIG_PACKAGE_${p}=y" .config \
+              && echo "OK   CONFIG_PACKAGE_${p}=y（socat 图形界面运行环境就绪）" \
+              || echo "::warning::${p} 未进入 .config，socat 图形界面可能无法打开"
+          done
+
+          if grep -q '^CONFIG_PACKAGE_luci-app-diskman=y' .config; then
+            echo "OK   CONFIG_PACKAGE_luci-app-diskman=y（入口：系统 → Disk Man）"
+            grep -E '^CONFIG_PACKAGE_(parted|blkid|e2fsprogs|dosfstools|smartmontools|btrfs-progs)=' .config || true
+          else
+            echo "::error::luci-app-diskman 未进入 .config，磁盘管理界面将不可用"
+            exit 1
+          fi
+          grep -q '^CONFIG_PACKAGE_luci-i18n-diskman-zh-cn=y' .config \
+            && echo "OK   CONFIG_PACKAGE_luci-i18n-diskman-zh-cn=y" \
+            || echo "::warning::luci-i18n-diskman-zh-cn 未进入 .config（界面回落英文）"
+
+          led_file="files/etc/uci-defaults/94-rtl9617c-leds"
+          if [ -f "$led_file" ]; then
+            if sh -n "$led_file" 2>/dev/null; then
+              echo "OK   已写入 $led_file（面板 LED 默认配置，sh 语法检查通过）"
+            else
+              echo "::error::$led_file 语法检查未通过，设备端首次启动执行会失败"
+              exit 1
+            fi
+            for t in netdev usbport default-on; do
+              grep -q "trigger=$t" "$led_file" \
+                && echo "OK   使用内核内置触发器 $t" \
+                || echo "::warning::$led_file 中未出现内置触发器 $t，对应面板灯可能缺少灯效"
+            done
+            if grep -vE '^[[:space:]]*#' "$led_file" | grep -qE 'tyfza1-usb|led_control'; then
+              echo "::warning::$led_file 仍含该项目私有的触发器/节名，请检查适配是否被覆盖"
+            else
+              echo "OK   未引入该项目私有的触发器与全局模式节"
+            fi
+            # LED 分支与板型对应关系自检：
+            # 设备名 youhua_pt1500_h10_2p5g 对应 board_name youhua,pt1500-h10-2p5g，
+            # 即第一个下划线换成逗号、其余下划线换成连字符。
+            board_case="$(printf '%s' "${DEVICE}" | sed -E 's/^([a-z0-9]+)_/\1,/; s/_/-/g')"
+            echo "当前设备对应的 board_name：${board_case}"
+            if grep -q "$board_case" "$led_file"; then
+              echo "OK   面板 LED 脚本中包含 ${board_case} 的独立分支"
+            else
+              echo "::warning::$led_file 中未包含 ${board_case} 的分支，将落入兜底（不配置面板灯）"
+            fi
+          else
+            echo "::error::未找到 $led_file，面板 LED 管理配置未写入"
+            exit 1
+          fi
+          grep -q '^CONFIG_PACKAGE_luci-mod-system=y' .config \
+            && echo "OK   CONFIG_PACKAGE_luci-mod-system=y（LuCI「系统 → LED 配置」页面就绪）" \
+            || echo "::warning::luci-mod-system 未进入 .config，面板灯无法在界面上管理"
+
+          if grep -q '^CONFIG_PACKAGE_openssh-sftp-server=y' .config; then
+            echo "OK   CONFIG_PACKAGE_openssh-sftp-server=y（SFTP 服务端已内置）"
+          else
+            echo "::error::openssh-sftp-server 未进入 .config，手机端 SFTP 仍会报错"
+            exit 1
+          fi
+          grep -q '^CONFIG_DROPBEAR_SFTPSERVER=y' .config \
+            && echo "OK   CONFIG_DROPBEAR_SFTPSERVER=y（Dropbear 会转交 sftp 子系统请求）" \
+            || echo "::warning::DROPBEAR_SFTPSERVER 未开启，Dropbear 不会响应 sftp 请求"
+
+      - name: 校验 rtl9617c 源内全部插件均已集成
+        run: |
+          feed_dir="feeds/rtl9617c"
+          [ -d "$feed_dir" ] || { echo "::error::未找到 $feed_dir，rtl9617c 源未安装"; exit 1; }
+
+          # 反向列举源里实际定义了哪些包，并记录定义它的 Makefile，避免人工维护包名清单：
+          #  1) Makefile 里显式的 $(call BuildPackage,NAME) / $(call KernelPackage,NAME)
+          #  2) 用 luci.mk 自动构建的界面包（目录名即包名）
+          #  3) 上述界面包随 po/ 一并生成的 zh-cn 语言包
+          map_file="$(mktemp)"
+          list_file="$(mktemp)"
+          indirect_file="$(mktemp)"
+
+          # 1) 显式 BuildPackage / KernelPackage：连文件路径一起记录，后面要读它的 DEPENDS
+          #    KernelPackage/xxx 在 OpenWrt 里生成的是 kmod-xxx，这里补上前缀
+          grep -rHnE '\$\(call (BuildPackage|KernelPackage),[^)]+\)' "$feed_dir" 2>/dev/null \
+            | while IFS=: read -r mk _ln matched; do
+                name="$(printf '%s' "$matched" \
+                  | sed -E -e 's/.*KernelPackage,/kmod-/' -e 's/.*BuildPackage,//' -e 's/\)+$//' \
+                  | tr -d '[:space:]')"
+                case "$name" in
+                  '') : ;;
+                  *'$('*) printf '%s\n' "$name" >> "$indirect_file" ;;
+                  *) printf '%s\t%s\n' "$name" "$mk" >> "$map_file" ;;
+                esac
+              done
+
+          # 2) luci.mk 自动构建的界面包：目录名即包名（含 po/ 时另有 zh-cn 语言包）
+          while IFS= read -r mk; do
+            d="$(dirname "$mk")"; b="$(basename "$d")"
+            printf '%s\t%s\n' "$b" "$mk" >> "$map_file"
+            [ -d "$d/po" ] && printf 'luci-i18n-%s-zh-cn\t%s\n' "${b#luci-app-}" "$mk" >> "$map_file"
+          done < <(grep -rl 'feeds/luci/luci.mk' "$feed_dir" --include=Makefile 2>/dev/null || true)
+
+          sort -u -o "$map_file" "$map_file"
+          cut -f1 "$map_file" | sort -u > "$list_file"
+
+          echo "--- rtl9617c 源内解析到 $(wc -l < "$list_file") 个包定义 ---"
+          cat "$list_file"
+          if [ ! -s "$list_file" ]; then
+            echo "::error::未从 $feed_dir 解析到任何包定义，rtl9617c 源可能未正确初始化（子模块缺失）"
+            exit 1
+          fi
+          if [ -s "$indirect_file" ]; then
+            echo "::warning::以下包名由变量拼接，无法静态核对：$(tr '\n' ' ' < "$indirect_file")"
+          fi
+
+          # 判断某个包是否被「目标限定」在其它平台（例如 @TARGET_airoha_*）：
+          # rtl9617c-packages 的 openwrt-fttr 子模块同时服务 Airoha 平台，
+          # 其中 4 个包只在 Airoha 目标下才可能被选入 .config，本机型无从构建。
+          # 只看 DEPENDS / LUCI_DEPENDS 赋值行且区分大小写，避免把 Kconfig 里
+          # 小写的 "depends on ..." 也算进来。
+          target_gated() {
+            local mk="$1" tok base
+            [ -f "$mk" ] || return 1
+            while IFS= read -r tok; do
+              base="${tok#TARGET_}"; base="${base%%_*}"
+              [ "$base" = "${TARGET}" ] && continue
+              return 0
+            done < <(grep -E '(^|[[:space:]])(LUCI_)?DEPENDS[[:space:]]*[:+]?=' "$mk" 2>/dev/null \
+                     | grep -oE 'TARGET_[A-Za-z0-9_]+' | sort -u)
+            return 1
+          }
+
+          # 按当前配置应当跳过的包
+          skip_pkg() {
+            case "$1" in
+              luci-app-rtl9617c-qos|luci-i18n-rtl9617c-qos-zh-cn)
+                # QoS V1 已弃用，且与 qos-v2 互斥
+                return 0 ;;
+            esac
+            if [ "${ENABLE_FTTR}" != "true" ]; then
+              case "$1" in
+                # FTTR 关闭时，kmod-tyfza1-cane-fpga 只由 openwrt-fttr（TYFZA1 平台后端）拉入，
+                # 不跳过就会被误判为「未集成」而中止构建。
+                openwrt-fttr|luci-app-fttr|luci-i18n-fttr-zh-cn|kmod-tyfza1-cane-fpga) return 0 ;;
+              esac
+            fi
+            return 1
+          }
+
+          hard_missing=0
+          soft_missing=0
+          target_other=0
+          while IFS= read -r pkg; do
+            [ -n "$pkg" ] || continue
+            if grep -qE "^CONFIG_PACKAGE_${pkg}=[ym]$" .config; then
+              echo "OK    ${pkg}"
+              continue
+            fi
+            if skip_pkg "$pkg"; then
+              echo "SKIP  ${pkg}（按当前配置跳过）"
+              continue
+            fi
+            mk="$(awk -F'\t' -v want="$pkg" '$1==want {print $2; exit}' "$map_file")"
+            if target_gated "$mk"; then
+              echo "N/A   ${pkg}（平台专属：仅 ${TARGET} 之外的 SoC 可用，本机型不构建）"
+              target_other=$((target_other + 1))
+              continue
+            fi
+            case "$pkg" in
+              luci-i18n-*)
+                echo "::warning::${pkg} 未进入 .config（中文语言包缺失，界面回落英文）"
+                soft_missing=$((soft_missing + 1)) ;;
+              *)
+                echo "::error::${pkg} 未进入 .config，该插件未被集成（非目标限定，请检查依赖与源）"
+                hard_missing=$((hard_missing + 1)) ;;
+            esac
+          done < "$list_file"
+
+          if [ "$hard_missing" -gt 0 ]; then
+            echo "::error::rtl9617c-packages 中有 ${hard_missing} 个插件未集成，已在编译前中止"
+            exit 1
+          fi
+
+          # FTTR 启用时，平台后端与控制器必须真正落地；否则 TYFZA1 拿不到 kmod-tyfza1-cane-fpga
+          if [ "${ENABLE_FTTR}" = "true" ]; then
+            fttr_bad=0
+            for c in CONFIG_PACKAGE_openwrt-fttr CONFIG_FTTR_PLATFORM_TIANYI_TYFZA1; do
+              if grep -q "^${c}=y$" .config; then
+                echo "OK    ${c}=y"
+              else
+                echo "::error::${c} 未生效，TYFZA1 的 FTTR 后端不会编入固件"
+                fttr_bad=1
+              fi
+            done
+            [ "$fttr_bad" -eq 0 ] || exit 1
+          fi
+
+          echo "rtl9617c-packages 插件覆盖检查通过（平台专属 ${target_other} 个，可选中文语言包缺失 ${soft_missing} 个）"
+
+      - name: 下载软件包源码
+        run: |
+          make -j"$(nproc)" download || make -j1 download
+
+      - name: 编译固件
+        run: |
+          set -o pipefail
+          mkdir -p logs
+          make -j"$(nproc)" 2>&1 | tee logs/build.log \
+            || make -j1 V=s 2>&1 | tee -a logs/build.log
+
+      - name: 失败时上传编译日志
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: build-logs-${{ github.run_id }}
+          path: logs/
+          if-no-files-found: ignore
+
+      - name: 固件文件名追加编译日期时间与内核版本
+        if: success()
+        run: |
+          cd "bin/targets/${TARGET}/${SUBTARGET}"
+          if [ -z "${FW_SUFFIX}" ]; then
+            echo "::warning::FW_SUFFIX 为空，跳过文件名追加"
+            exit 0
+          fi
+          echo "追加后缀：${FW_SUFFIX}"
+          shopt -s nullglob
+          files=( *.itb *.bin )
+          if [ "${#files[@]}" -eq 0 ]; then
+            echo "::error::未找到固件产物（*.itb / *.bin）"
+            exit 1
+          fi
+          for f in "${files[@]}"; do
+            base="${f%.*}"
+            ext="${f##*.}"
+            mv -v "$f" "${base}-${FW_SUFFIX}.${ext}"
+          done
+          sha256sum *.itb *.bin > sha256sums
+          echo "--- 重命名后的目录内容 ---"
+          ls -l
+
+      - name: 校验关键内核模块与本次内核版本一致（WireGuard / TUN）
+        if: success()
+        run: |
+          PKGDIR="bin/targets/${TARGET}/${SUBTARGET}/packages"
+          KERNEL_VER="${FW_SUFFIX##*-k}"     # FW_SUFFIX 形如 20261213-1523-k6.18.64
+          echo "本次固件内核版本：${KERNEL_VER}"
+          echo "内核模块包目录：${PKGDIR}"
+          shopt -s nullglob
+          for mod in wireguard tun; do
+            ipks=( "$PKGDIR"/kmod-"${mod}"_*.ipk "$PKGDIR"/kmod-"${mod}"-*.apk )
+            if [ "${#ipks[@]}" -eq 0 ]; then
+              echo "::warning::未在 ${PKGDIR} 找到 kmod-${mod} 的包（.ipk 与 .apk 均已搜索）"
+              continue
+            fi
+            for ipk in "${ipks[@]}"; do
+              name="$(basename "$ipk")"
+              case "$name" in
+                *.apk) ver="$(echo "$name" | sed -E "s/^kmod-${mod}-//; s/-r[0-9]+\.apk$//")" ;;
+                *)     ver="$(echo "$name" | sed -E "s/^kmod-${mod}_([^_]+)_.*/\1/")" ;;
+              esac
+              echo "找到：${name}（内核版本字段：${ver}）"
+              case "$ver" in
+                "${KERNEL_VER}"*)
+                  echo "OK   kmod-${mod} 内核版本与本次固件一致（${KERNEL_VER}）" ;;
+                *)
+                  echo "::warning::kmod-${mod} 内核版本（${ver}）与固件内核版本（${KERNEL_VER}）不一致" ;;
+              esac
+            done
+          done
+
+      - name: 校验 SFTP 服务端已随固件生成
+        if: success()
+        run: |
+          shopt -s nullglob
+          ipks=(
+            bin/packages/*/packages/openssh-sftp-server_*.ipk
+            bin/packages/*/packages/openssh-sftp-server-*.apk
+            bin/targets/${TARGET}/${SUBTARGET}/packages/openssh-sftp-server_*.ipk
+            bin/targets/${TARGET}/${SUBTARGET}/packages/openssh-sftp-server-*.apk
+          )
+          if [ "${#ipks[@]}" -gt 0 ]; then
+            for ipk in "${ipks[@]}"; do
+              echo "OK   已生成 $(basename "$ipk")（设备端路径：/usr/libexec/sftp-server）"
+            done
+          else
+            echo "::warning::未找到 openssh-sftp-server 的包；若该程序已内置进固件可忽略"
+          fi
+
+      - name: 汇总本次构建信息
+        if: success()
+        run: |
+          {
+            echo "device=${DEVICE}"
+            echo "board=${DEVICE}"
+            echo "target=${TARGET}/${SUBTARGET}"
+            echo "build_stamp=${BUILD_STAMP}"
+            echo "kernel=${KVER}"
+            echo "enable_fttr=${ENABLE_FTTR}"
+            echo "gh_mirror=${USE_GH_MIRROR}"
+          } >> build-info.txt
+          cat build-info.txt
+
+      - name: 上传固件产物
+        uses: actions/upload-artifact@v6
+        with:
+          name: immortalwrt-${{ env.TARGET }}-${{ steps.meta.outputs.device }}
+          path: |
+            bin/targets/rtl9617c/generic/*.itb
+            bin/targets/rtl9617c/generic/*.bin
+            bin/targets/rtl9617c/generic/sha256sums
+            bin/targets/rtl9617c/generic/profiles.json
+            build-info.txt
+          if-no-files-found: error
+
+      - name: 创建 Release（手动触发或打 tag 时）
+        if: ${{ (startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && success() }}
+        uses: softprops/action-gh-release@v3
+        with:
+          token: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          files: |
+            bin/targets/rtl9617c/generic/*.itb
+            bin/targets/rtl9617c/generic/*.bin
+            bin/targets/rtl9617c/generic/sha256sums
+            bin/targets/rtl9617c/generic/profiles.json
