@@ -249,13 +249,14 @@ fi
 
 # ---------------------------------------------------------
 # 插件开关
+# 默认值可被环境变量覆盖（workflow_dispatch 的可选插件开关）
 # ---------------------------------------------------------
-ADD_ZEROTIER_LUCI=true  # luci-app-zerotier（若上游 feeds 已用 immortalwrt/luci 则自动跳过防撞车）
+ADD_ZEROTIER_LUCI="${ADD_ZEROTIER_LUCI:-true}"  # luci-app-zerotier（若上游 feeds 已用 immortalwrt/luci 则自动跳过防撞车）
 
-ADD_PASSWALL2=false     # luci-app-passwall2
-ADD_OPENCLASH=false     # luci-app-openclash ⚠ 依赖 Ruby/Rust，编译极慢
-ADD_MOSDNS=false        # luci-app-mosdns
-ADD_LUCKY=false         # luci-app-lucky（DDNS + socat）
+ADD_PASSWALL2="${ADD_PASSWALL2:-false}"   # luci-app-passwall2
+ADD_OPENCLASH="${ADD_OPENCLASH:-false}"   # luci-app-openclash ⚠ 依赖 Ruby/Rust，编译极慢
+ADD_MOSDNS="${ADD_MOSDNS:-false}"         # luci-app-mosdns
+ADD_LUCKY="${ADD_LUCKY:-false}"           # luci-app-lucky（DDNS + 反向代理）
 
 USES_IMMORTAL_LUCI=false
 if [ -f feeds.conf.default ] && grep -qi 'immortalwrt/luci' feeds.conf.default; then
@@ -297,8 +298,14 @@ fi
 # passwall2
 # ---------------------------------------------------------
 if [ "$ADD_PASSWALL2" = "true" ]; then
-  clone https://github.com/Openwrt-Passwall/openwrt-passwall2 "$PKG_DIR/openwrt-passwall2" main
-  clone https://github.com/xiaorouji/openwrt-passwall-packages "$PKG_DIR/openwrt-passwall-packages" main
+  if ! clone https://github.com/Openwrt-Passwall/openwrt-passwall2 "$PKG_DIR/openwrt-passwall2" main; then
+    echo "::error::openwrt-passwall2 拉取失败"
+    exit 1
+  fi
+  if ! clone https://github.com/xiaorouji/openwrt-passwall-packages "$PKG_DIR/openwrt-passwall-packages" main; then
+    echo "::error::openwrt-passwall-packages 拉取失败"
+    exit 1
+  fi
 fi
 
 # ---------------------------------------------------------
@@ -306,9 +313,16 @@ fi
 # ---------------------------------------------------------
 if [ "$ADD_OPENCLASH" = "true" ]; then
   echo "::warning::OpenClash 会触发 Ruby/Rust 编译，耗时极长"
-  clone https://github.com/vernesong/OpenClash "$PKG_DIR/OpenClash" master
-  mv "$PKG_DIR/OpenClash/luci-app-openclash" "$PKG_DIR/luci-app-openclash" 2>/dev/null
+  if ! clone https://github.com/vernesong/OpenClash "$PKG_DIR/OpenClash" master; then
+    echo "::error::OpenClash 拉取失败"
+    exit 1
+  fi
+  mv "$PKG_DIR/OpenClash/luci-app-openclash" "$PKG_DIR/luci-app-openclash" 2>/dev/null || true
   rm -rf "$PKG_DIR/OpenClash"
+  if [ ! -f "$PKG_DIR/luci-app-openclash/Makefile" ]; then
+    echo "::error::luci-app-openclash Makefile 不存在（OpenClash 仓库结构可能变化）"
+    exit 1
+  fi
 fi
 
 # ---------------------------------------------------------
@@ -327,13 +341,21 @@ if [ "$ADD_MOSDNS" = "true" ]; then
     echo "✅ 已拷贝: luci-app-mosdns（本体用 feeds）"
   else
     echo "::error::luci-app-mosdns 拉取失败或结构变化"
+    exit 1
   fi
   rm -rf "$MD_TMP"
 fi
 
 # --- lucky ---
 if [ "$ADD_LUCKY" = "true" ]; then
-  clone https://github.com/sirpdboy/luci-app-lucky "$PKG_DIR/luci-app-lucky" main
+  if ! clone https://github.com/sirpdboy/luci-app-lucky "$PKG_DIR/luci-app-lucky" main; then
+    echo "::error::luci-app-lucky 拉取失败"
+    exit 1
+  fi
+  if [ ! -f "$PKG_DIR/luci-app-lucky/luci-app-lucky/Makefile" ] && [ ! -f "$PKG_DIR/luci-app-lucky/Makefile" ]; then
+    echo "::error::luci-app-lucky 目录结构不符（缺少 luci-app-lucky/Makefile）"
+    exit 1
+  fi
 fi
 
 # ---------------------------------------------------------
