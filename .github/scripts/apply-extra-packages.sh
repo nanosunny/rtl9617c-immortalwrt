@@ -6,6 +6,10 @@
 # 「强制目标平台与机型 / make defconfig」之前调用（cwd = openwrt）。
 #
 # 环境变量：
+#   OPT_RTL9617C_PON / OPT_RTL9617C_PE / OPT_RTL9617C_QOS_V2 /
+#   OPT_RTL9617C_QOS_V1 / OPT_RTL9617C_IPTV_V2 / OPT_RTL9617C_MULTIWAN /
+#   OPT_RTL9617C_STATUS_TEMP
+#       true | false（PON/PE/QoS-v2/IPTV/状态挂件默认 true，QoS-v1/MultiWAN 默认 false）
 #   OPT_OPENCLASH / OPT_PASSWALL2 / OPT_MOSDNS / OPT_LUCKY / OPT_WIREGUARD
 #       true | false（默认 false）
 #   EXTRA_PACKAGES
@@ -49,6 +53,63 @@ disable_pkg() {
 echo "=========================================="
 echo "应用可选插件 / 额外软件包"
 echo "=========================================="
+
+# ---------------------------------------------------------
+# rtl9617c-packages 组件（PON / PE / QoS / IPTV / MultiWAN / 状态挂件）
+# ---------------------------------------------------------
+if [ "${OPT_RTL9617C_QOS_V1:-false}" = "true" ] && [ "${OPT_RTL9617C_QOS_V2:-true}" = "true" ]; then
+  echo "::error::rtl9617c_qos_v1 与 rtl9617c_qos_v2 互斥，请只勾选其中一个"
+  exit 1
+fi
+
+if [ "${OPT_RTL9617C_STATUS_TEMP:-true}" = "true" ] && [ "${OPT_RTL9617C_PON:-true}" != "true" ]; then
+  echo "::error::rtl9617c_status_temp 依赖 rtl9617c_pon，请同时勾选 PON 组件"
+  exit 1
+fi
+
+if [ "${OPT_RTL9617C_PON:-true}" = "true" ]; then
+  echo "--- 9617c 组件: PON 控制套件 ---"
+  enable_pkg rtl9617c-pon-control
+  enable_pkg luci-app-rtl9617c-pon
+  enable_pkg luci-i18n-rtl9617c-pon-zh-cn
+fi
+
+if [ "${OPT_RTL9617C_PE:-true}" = "true" ]; then
+  echo "--- 9617c 组件: PE 协处理器 ---"
+  enable_pkg rtl9617c-pe-offload
+  enable_pkg luci-app-rtl9617c-pe
+  enable_pkg luci-i18n-rtl9617c-pe-zh-cn
+fi
+
+if [ "${OPT_RTL9617C_QOS_V2:-true}" = "true" ]; then
+  echo "--- 9617c 组件: QoS v2 ---"
+  enable_pkg luci-app-rtl9617c-qos-v2
+  enable_pkg luci-i18n-rtl9617c-qos-v2-zh-cn
+fi
+
+if [ "${OPT_RTL9617C_QOS_V1:-false}" = "true" ]; then
+  echo "--- 9617c 组件: QoS v1（旧版）---"
+  enable_pkg luci-app-rtl9617c-qos
+  enable_pkg luci-i18n-rtl9617c-qos-zh-cn
+fi
+
+if [ "${OPT_RTL9617C_IPTV_V2:-true}" = "true" ]; then
+  echo "--- 9617c 组件: IPTV v2 ---"
+  enable_pkg luci-app-rtl9617c-iptv-v2
+  enable_pkg luci-i18n-rtl9617c-iptv-v2-zh-cn
+fi
+
+if [ "${OPT_RTL9617C_MULTIWAN:-false}" = "true" ]; then
+  echo "--- 9617c 组件: 多宽带业务总控 ---"
+  enable_pkg rtl9617c-mwan-tcn
+  enable_pkg luci-app-rtl9617c-multiwan
+  enable_pkg luci-i18n-rtl9617c-multiwan-zh-cn
+fi
+
+if [ "${OPT_RTL9617C_STATUS_TEMP:-true}" = "true" ]; then
+  echo "--- 9617c 组件: 状态页温度挂件 ---"
+  enable_pkg luci-app-rtl9617c-status-temp
+fi
 
 if [ "${OPT_OPENCLASH:-false}" = "true" ]; then
   echo "--- 插件: OpenClash ---"
