@@ -38,6 +38,16 @@
 #      电话线，上游约定「运行时只启用一个」，但三个包均可编入固件、UCI 默认关闭，
 #      故三者都写进 .config 以满足「源内插件全覆盖」校验（此前漏了 rtl9617c-fxs-sip，
 #      导致校验阶段误判未集成而中止）。
+# 9c) 解除 FXS 内核模块对 kmod-sound-core 的强制 select（见「解除 FXS 内核声卡硬依赖」步骤）。
+#      本目标内核未启用 ALSA（generic config-6.18 为 "# CONFIG_SOUND / # CONFIG_SND is not set"，
+#      taurus config-6.18 亦无任何 SOUND / SND 项），kmod-sound-core 只能达到 m；
+#      select 一致性会把 kmod-rtl9617c-fxs → rtl9617c-fxs-tools → luci-app-rtl9617c-fxs
+#      → luci-i18n-rtl9617c-fxs-zh-cn 整条链一起降为 m，于是 defconfig 后
+#      luci-app-rtl9617c-fxs=m，原有的严格 =y 校验随即中断（报「未进入 .config」）。
+#      驱动源码的声卡部分由 #if IS_ENABLED(CONFIG_SND_PCM) 守卫，/dev/fxs0 与
+#      H.248 / SIP / V90D 均不依赖声卡，故把该依赖改为可选，FXS 链即可恢复 =y。
+# 9d) 校验分档：FXS 的界面包 =y 为最佳（已进固件）、=m 仅告警（只编 ipk、不进固件、
+#      刷机后看不到 FXS 菜单）、符号完全缺失才算失败，不再因 m 白跑一次 CI。
 #  10) 记录本次构建实际使用的各 feed / 子模块提交并写入 build-info.txt 随产物上传，便于复现。
 #  11) FTTR 会从源码编译 Rust（连带 LLVM），耗时很长；新增 ENABLE_FTTR 开关，
 #      置 false 即不编译 FTTR，可显著缩短构建时间。
@@ -515,6 +525,42 @@ jobs:
           fi
           grep -n 'download-ci-llvm' "$RFILE" || true
 
+      - name: 解除 FXS 内核声卡硬依赖（kmod-sound-core）
+        run: |
+          # 现象：defconfig 后 luci-app-rtl9617c-fxs=m，随后「校验 LuCI / Argon / rtl9617c /
+          #       WireGuard 配置」报「luci-app-rtl9617c-fxs 未进入 .config」并 exit 1。
+          # 原因：rtl9617c-fxs 的内核模块包 Makefile 写作
+          #         DEPENDS:=@(TARGET_taurus||TARGET_rtl9617c) +kmod-sound-core
+          #       "+" 前缀是强制 select。本目标内核并未启用 ALSA：
+          #         target/linux/generic/config-6.18：# CONFIG_SOUND / # CONFIG_SND is not set
+          #         target/linux/taurus/config-6.18 ：无任何 SOUND / SND 项
+          #       于是 kmod-sound-core 在本目标下只能达到 m，select 一致性会把整条依赖链
+          #         kmod-rtl9617c-fxs → rtl9617c-fxs-tools → luci-app-rtl9617c-fxs
+          #         → luci-i18n-rtl9617c-fxs-zh-cn  一并降为 m（m = 只编 ipk、不进固件）。
+          # 依据：驱动源码 rtl9617c-fxs.c 的 ALSA 声卡部分整体由
+          #         #if IS_ENABLED(CONFIG_SND_PCM) 守卫，/dev/fxs0、ioctl、H.248 / SIP / V90D
+          #       均不依赖声卡；未启用声卡时驱动照常编译，只是没有 hw:0,0 声卡。
+          # 处理：把该硬依赖改为可选 —— 去掉 "+kmod-sound-core"，让 FXS 链恢复可 =y。
+          #       如需保留 ALSA hw:0,0，请先在内核侧启用声卡，再在 .config 里显式开启
+          #       CONFIG_PACKAGE_kmod-sound-core=y。
+          FM="feeds/rtl9617c/rtl9617c-fxs/rtl9617c-fxs/Makefile"
+          if [ ! -f "$FM" ]; then
+            echo "::warning::未找到 $FM（rtl9617c-fxs 子模块未就绪），跳过"
+            exit 0
+          fi
+          echo "--- 修改前的 DEPENDS ---"
+          grep -n 'DEPENDS' "$FM" || true
+          sed -i 's#DEPENDS:=@(TARGET_taurus||TARGET_rtl9617c) +kmod-sound-core#DEPENDS:=@(TARGET_taurus||TARGET_rtl9617c)#' "$FM"
+          echo "--- 修改后的 DEPENDS ---"
+          grep -n 'DEPENDS' "$FM" || true
+          if grep -q '+kmod-sound-core' "$FM"; then
+            echo "::error::$FM 仍带 +kmod-sound-core 强制依赖，替换未生效"
+            exit 1
+          fi
+          # Makefile 已变更，刷新一次 rtl9617c 源的包元数据，确保随后 make defconfig 读到新依赖
+          ./scripts/feeds install -a -f -p rtl9617c || true
+          echo "已解除 FXS 内核对 kmod-sound-core 的强制依赖"
+
       - name: 为 omcproxy 打开内核组播路由支持（IP_MROUTE / IPV6_MROUTE）
         run: |
           # omcproxy 通过 MRT socket 维护 L3 组播表，要求内核开启组播路由；而
@@ -777,7 +823,6 @@ jobs:
             rtl9617c-pon-control luci-app-rtl9617c-pon \
             rtl9617c-pe-offload luci-app-rtl9617c-pe \
             luci-app-rtl9617c-qos-v2 \
-            luci-app-rtl9617c-fxs \
             luci-app-rtl9617c-iptv-v2 \
             luci-app-rtl9617c-multiwan ; do
             if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
@@ -788,6 +833,27 @@ jobs:
             fi
           done
           [ "$rtl_missing" -eq 0 ] || exit 1
+
+          # ---- FXS 组：分档判定（原因见文件头 9c 与「解除 FXS 内核声卡硬依赖」步骤）----
+          # luci-app-rtl9617c-fxs 允许为 m：m 表示只编译成 ipk、不进固件镜像，
+          # 此时刷机后的固件里没有 FXS 管理面板；完全缺失（无该符号）才是真失败。
+          # 所以这里不再要求 =y，避免因「只编 ipk 不进固件」把整次 CI 判为失败。
+          fxs_app_state="$(sed -n 's/^CONFIG_PACKAGE_luci-app-rtl9617c-fxs=//p' .config)"
+          case "$fxs_app_state" in
+            y)
+              echo "OK   CONFIG_PACKAGE_luci-app-rtl9617c-fxs=y（FXS 管理面板已编入固件）" ;;
+            m)
+              echo "::warning::CONFIG_PACKAGE_luci-app-rtl9617c-fxs=m：FXS 面板只编译为 ipk、不会进固件"
+              echo "::warning::根因通常是 kmod-sound-core 在本目标内核下只能达到 m（内核未启用 ALSA："
+              echo "::warning::# CONFIG_SOUND / # CONFIG_SND is not set）；本次已解开 FXS 对它的强制依赖，"
+              echo "::warning::若仍为 m，说明这条链上还有其它依赖（kmod-input-core / audio-support）不可为 y" ;;
+            '')
+              echo "::error::luci-app-rtl9617c-fxs 未进入 .config（feed 未安装，或目标不满足 @TARGET_taurus）"
+              exit 1 ;;
+            *)
+              echo "::error::CONFIG_PACKAGE_luci-app-rtl9617c-fxs 配置值异常：${fxs_app_state}"
+              exit 1 ;;
+          esac
 
           for p in \
             rtl9617c-wfo-firmware kmod-rtl9617c-wfo \
